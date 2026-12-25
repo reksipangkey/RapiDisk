@@ -1,6 +1,66 @@
-# RapiDisk
+<p align="center"><img src="assets/rapidisk.png" alt="Ikon RapiDisk" width="96"></p>
 
-Aplikasi desktop Windows ringan berbasis **100% Pure Rust** (`eframe`/`egui` + Win32 API) untuk optimasi penyimpanan, pembersihan terkurasi yang aman, analisis disk visual (*Interactive Squarified Treemap* & *sparse-aware*), pratinjau foto/video, serta pemeliharaan sistem — dikompilasi menjadi **1 file `.exe` native (< 5 MB)** tanpa Node.js, WebView, maupun FFmpeg eksternal.
+<h1 align="center">RapiDisk</h1>
+
+<p align="center"><b>Aplikasi desktop Windows ringan berbasis 100% Pure Rust untuk optimasi penyimpanan &amp; analisis disk visual.</b><br>
+Pembersihan terkurasi yang aman, Interactive Squarified Treemap, pratinjau foto/video, dan pemeliharaan sistem.<br>
+Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, WebView, maupun FFmpeg eksternal.</p>
+
+<p align="center">
+  <a href="https://github.com/reksipangkey/RapiDisk/releases/latest"><img src="https://img.shields.io/github/v/release/reksipangkey/RapiDisk?label=latest&style=flat-square" alt="Latest release"></a>
+  <a href="https://github.com/reksipangkey/RapiDisk/releases"><img src="https://img.shields.io/github/downloads/reksipangkey/RapiDisk/total?style=flat-square" alt="Total downloads"></a>
+  <a href="https://github.com/reksipangkey/RapiDisk/stargazers"><img src="https://img.shields.io/github/stars/reksipangkey/RapiDisk?style=flat-square" alt="Stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/reksipangkey/RapiDisk/releases/latest"><b>Download untuk Windows</b></a> &nbsp;·&nbsp;
+  <a href="#download"><b>Installer &amp; Portable</b></a> &nbsp;·&nbsp;
+  <a href="#preview">Preview</a> &nbsp;·&nbsp;
+  <a href="#cara-build-windows-x86_64">Cara Build</a> &nbsp;·&nbsp;
+  <a href="docs/PRD.md">Dokumentasi</a>
+</p>
+
+<!-- TODO: Tambahkan gambar hero preview ke assets/preview-home.webp lalu hapus komentar ini
+<p align="center"><img src="assets/preview-home.webp" alt="Tampilan utama RapiDisk: Dasbor Drive dan Potensi Optimasi" width="760"></p>
+-->
+
+**Di halaman ini:** [Download](#download) · [Preview](#preview) · [Fitur Utama](#fitur-utama-v10) · [Guardrail Keamanan](#guardrail-keamanan) · [Cara Build](#cara-build-windows-x86_64) · [Dokumentasi](#dokumentasi)
+
+---
+
+## Download
+
+| Sistem | Unduh | Catatan |
+|---|---|---|
+| **Windows 10 / 11** (64-bit) | [**Installer (Setup)**](https://github.com/reksipangkey/RapiDisk/releases/latest) | Disarankan: `RapiDisk-vX.Y.Z-setup-x64.exe`, memasang shortcut Start Menu & Uninstaller otomatis |
+| | [**Portable (`.exe`)**](https://github.com/reksipangkey/RapiDisk/releases/latest) | `RapiDisk-vX.Y.Z-portable-x64.exe` (< 5 MB), langsung dijalankan tanpa instalasi |
+| | [`SHA256SUMS.txt`](https://github.com/reksipangkey/RapiDisk/releases/latest) | Hash SHA-256 resmi untuk memverifikasi integritas file rilis |
+
+- **Windows SmartScreen:** Saat pertama kali menjalankan installer/portable, Windows SmartScreen mungkin menampilkan peringatan karena binary belum ditandatangani sertifikat berbayar — klik **More info → Run anyway**.
+- **Tanpa dependensi tambahan:** Tidak membutuhkan Node.js, WebView2, .NET Runtime, maupun FFmpeg eksternal.
+- **Mode Admin (UAC):** Opsional; hanya diminta saat membersihkan kategori **Sistem** atau menjalankan **WinSxS Cleanup (`DISM`)**.
+
+---
+
+## Preview
+
+*Screenshot preview aplikasi akan segera ditambahkan.*
+
+<!-- TODO: Simpan gambar screenshot ke folder assets/ lalu hapus komentar ini untuk mengaktifkan galeri preview.
+<p align="center"><img src="assets/preview-overview.webp" alt="Dasbor Drive RapiDisk dengan Donut Gauge dan Hero Card Potensi Optimasi" width="900"><br>
+<sub><b>Dasbor Drive</b>: pemantauan ruang disk real-time dan total potensi optimasi</sub></p>
+
+<table>
+<tr>
+<td width="50%"><img src="assets/shot-cleaner.webp" alt="Pembersih Terkurasi RapiDisk"><br><sub><b>Pembersih Terkurasi</b>: kategori Aman, Browser &amp; Kreatif, hingga Sistem</sub></td>
+<td width="50%"><img src="assets/shot-treemap.webp" alt="Analisis Disk Visual Interactive Squarified Treemap"><br><sub><b>Analisis Disk Visual</b>: Squarified Treemap interaktif &amp; sparse-aware</sub></td>
+</tr>
+<tr>
+<td><img src="assets/shot-preview.webp" alt="File Preview dan Modal Lightbox foto serta video"><br><sub><b>File Preview &amp; Lightbox</b>: pratinjau foto, thumbnail &amp; metadata video</sub></td>
+<td><img src="assets/shot-maintenance.webp" alt="Pemeliharaan Windows dan Auto-Relokasi Cache"><br><sub><b>Pemeliharaan &amp; Relokasi</b>: WinSxS, Compact OS, serta auto-relokasi cache</sub></td>
+</tr>
+</table>
+-->
 
 ---
 
