@@ -1,0 +1,555 @@
+use crate::core::cleaner::{CleanTarget, CleanerCategory};
+use crate::core::drives::{DriveHealth, DriveInfo};
+use crate::core::format::{format_bytes, format_count};
+use crate::ui::icons::{paint_icon, IconKind};
+use crate::ui::theme::{
+    bold_font, card_frame, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CANVAS, BG_CARD,
+    BG_CARD_HOVER, BG_INSET, BORDER_SUBTLE, STATUS_AMBER, STATUS_EMERALD, STATUS_ROSE, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Margin, Sense, Stroke, StrokeKind};
+use std::path::PathBuf;
+
+pub enum DashboardAction {
+    None,
+    OpenCleaner,
+    RescanAll,
+    OpenDriveExplorer(PathBuf),
+    AnalyzeDrive(PathBuf),
+}
+
+pub fn show_dashboard(
+    ui: &mut egui::Ui,
+    drives: &[DriveInfo],
+    targets: &[CleanTarget],
+    is_admin: bool,
+    is_scanning: bool,
+    cumulative_reclaimed_bytes: u64,
+) -> DashboardAction {
+    let mut action = DashboardAction::None;
+
+    let safe_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::Safe)
+        .map(|t| t.size_bytes)
+        .sum();
+    let safe_files: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::Safe)
+        .map(|t| t.file_count)
+        .sum();
+
+    let browser_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::BrowserCreative)
+        .map(|t| t.size_bytes)
+        .sum();
+    let browser_files: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::BrowserCreative)
+        .map(|t| t.file_count)
+        .sum();
+
+    let system_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::System)
+        .map(|t| t.size_bytes)
+        .sum();
+    let system_files: u64 = targets
+        .iter()
+        .filter(|t| t.category == CleanerCategory::System)
+        .map(|t| t.file_count)
+        .sum();
+
+    let total_cleanable: u64 = targets.iter().map(|t| t.size_bytes).sum();
+    let total_cleanable_files: u64 = targets.iter().map(|t| t.file_count).sum();
+    let any_scanned = targets.iter().any(|t| t.scanned);
+
+    // 1. Hero Card "Potensi Optimasi"
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        ui.horizontal(|ui| {
+            // Sisi Kiri: KPI Utama
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    let (ic_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    paint_icon(ui.painter(), ic_rect, IconKind::Cleaner, ACCENT_CYAN);
+                    ui.label(
+                        egui::RichText::new("POTENSI OPTIMASI RUANG")
+                            .font(bold_font(11.0))
+                            .color(ACCENT_CYAN),
+                    );
+                    if is_scanning {
+                        ui.add_space(6.0);
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Memindai target aman...")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+
+                let hero_value = if !any_scanned && is_scanning {
+                    "Menghitung...".to_owned()
+                } else {
+                    format_bytes(total_cleanable)
+                };
+                let hero_color = if total_cleanable > 0 {
+                    TEXT_PRIMARY
+                } else {
+                    STATUS_EMERALD
+                };
+
+                ui.label(
+                    egui::RichText::new(hero_value)
+                        .font(mono_font(28.0))
+                        .color(hero_color),
+                );
+
+                let desc = if is_scanning && !any_scanned {
+                    "Sedang menghitung ukuran fisik file sampah aman di disk Anda.".to_owned()
+                } else if total_cleanable > 0 {
+                    format!(
+                        "{} file sampah aman siap dibersihkan ke Recycle Bin.",
+                        format_count(total_cleanable_files)
+                    )
+                } else {
+                    "Seluruh target pembersih aman saat ini sudah bersih.".to_owned()
+                };
+                ui.label(egui::RichText::new(desc).size(12.5).color(TEXT_SECONDARY));
+            });
+
+            // Sisi Kanan: Tombol Aksi Cepat
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                if primary_cyan_button(ui, "Buka Pembersih") {
+                    action = DashboardAction::OpenCleaner;
+                }
+                if subtle_button(ui, "Pindai Ulang", IconKind::Refresh, !is_scanning) {
+                    action = DashboardAction::RescanAll;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Pemecahan per Kategori + Total Dihemat Sesi Ini
+        ui.columns(4, |cols| {
+            metric_mini_card(
+                &mut cols[0],
+                "Kategori Aman",
+                &format_bytes(safe_bytes),
+                &format!("{} file • 6 target", format_count(safe_files)),
+                STATUS_EMERALD,
+            );
+            metric_mini_card(
+                &mut cols[1],
+                "Browser & Kreatif",
+                &format_bytes(browser_bytes),
+                &format!("{} file • 5 target", format_count(browser_files)),
+                STATUS_AMBER,
+            );
+            metric_mini_card(
+                &mut cols[2],
+                "Sistem (Admin)",
+                &format_bytes(system_bytes),
+                &if is_admin {
+                    format!("{} file • Admin aktif", format_count(system_files))
+                } else {
+                    format!("{} file • Perlu Admin", format_count(system_files))
+                },
+                if is_admin { STATUS_EMERALD } else { STATUS_ROSE },
+            );
+            metric_mini_card(
+                &mut cols[3],
+                "Total Pernah Dihemat",
+                &format_bytes(cumulative_reclaimed_bytes),
+                "Kumulatif seluruh sesi (history.json)",
+                ACCENT_CYAN,
+            );
+        });
+    });
+
+    ui.add_space(18.0);
+
+    // 2. Judul Seksi Drive
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Status Drive Lokal")
+                .font(bold_font(15.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+        let critical_count = drives
+            .iter()
+            .filter(|d| d.health == DriveHealth::Critical)
+            .count();
+        let warning_count = drives
+            .iter()
+            .filter(|d| d.health == DriveHealth::Warning)
+            .count();
+
+        if critical_count > 0 {
+            health_pill(
+                ui,
+                &format!("{critical_count} Kritis"),
+                STATUS_ROSE,
+            );
+        }
+        if warning_count > 0 {
+            health_pill(
+                ui,
+                &format!("{warning_count} Waspada"),
+                STATUS_AMBER,
+            );
+        }
+        if critical_count == 0 && warning_count == 0 && !drives.is_empty() {
+            health_pill(ui, "Semua Sehat", STATUS_EMERALD);
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Grid Kartu Drive dengan Donut Gauge
+    if drives.is_empty() {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Tidak ada drive lokal terdeteksi.")
+                    .size(13.0)
+                    .color(TEXT_SECONDARY),
+            );
+        });
+    } else {
+        let col_count = if ui.available_width() >= 980.0 && drives.len() >= 3 {
+            3
+        } else if ui.available_width() >= 580.0 {
+            2
+        } else {
+            1
+        };
+
+        for row in drives.chunks(col_count) {
+            ui.columns(col_count, |cols| {
+                for (i, drive) in row.iter().enumerate() {
+                    if let Some(drv_act) = drive_card(&mut cols[i], drive) {
+                        action = drv_act;
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+    }
+
+    action
+}
+
+fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo) -> Option<DashboardAction> {
+    let mut act = None;
+    let health_color = match drive.health {
+        DriveHealth::Healthy => STATUS_EMERALD,
+        DriveHealth::Warning => STATUS_AMBER,
+        DriveHealth::Critical => STATUS_ROSE,
+    };
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        // Header kartu: Nama Drive + Filesystem + Badge Kesehatan
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(&drive.letter)
+                    .font(bold_font(17.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(if drive.is_removable {
+                    format!("{} (USB)", drive.label)
+                } else {
+                    drive.label.clone()
+                })
+                .size(13.5)
+                .color(TEXT_SECONDARY),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                health_pill(ui, drive.health.label(), health_color);
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(BG_INSET)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&drive.filesystem)
+                                .font(mono_font(10.0))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Konten Utama: Donut Gauge di kiri + Detail Monospace di kanan
+        ui.horizontal(|ui| {
+            let gauge_id = egui::Id::new(("drive_donut", &drive.letter));
+            let animated_pct =
+                ui.ctx()
+                    .animate_value_with_time(gauge_id, drive.used_percent / 100.0, 0.35);
+
+            paint_donut_gauge(ui, animated_pct, drive.used_percent, health_color);
+
+            ui.add_space(10.0);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+
+                ui.label(
+                    egui::RichText::new("Sisa Ruang")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}  ({:.1}%)",
+                        format_bytes(drive.free_bytes),
+                        drive.free_percent
+                    ))
+                    .font(mono_font(14.5))
+                    .color(health_color),
+                );
+
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Terpakai:").size(11.5).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format_bytes(drive.used_bytes))
+                            .font(mono_font(11.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Total:").size(11.5).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format_bytes(drive.total_bytes))
+                            .font(mono_font(11.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // Footer kartu: Tombol Analisis & Explorer
+        ui.horizontal(|ui| {
+            if subtle_accent_button(ui, "Analisis", IconKind::Analyzer, ACCENT_CYAN) {
+                act = Some(DashboardAction::AnalyzeDrive(drive.root_path.clone()));
+            }
+            if subtle_button(ui, "Explorer", IconKind::FolderOpen, true) {
+                act = Some(DashboardAction::OpenDriveExplorer(drive.root_path.clone()));
+            }
+        });
+    });
+
+    act
+}
+
+/// Menggambar Ring / Donut Gauge melingkar tajam via `egui::Painter`.
+fn paint_donut_gauge(ui: &mut egui::Ui, progress: f32, display_pct: f32, active_color: Color32) {
+    let size = 92.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = 37.0;
+    let thickness = 8.5;
+
+    // 1. Track lingkaran penuh
+    painter.circle_stroke(center, radius, Stroke::new(thickness, BG_INSET));
+    painter.circle_stroke(
+        center,
+        radius + thickness * 0.5,
+        Stroke::new(1.0_f32, with_alpha(BORDER_SUBTLE, 140)),
+    );
+
+    // 2. Busur aktif (mulai dari jam 12 searah jarum jam)
+    let clamped = progress.clamp(0.0, 1.0);
+    if clamped > 0.005 {
+        let start_angle = -std::f32::consts::FRAC_PI_2;
+        let sweep = std::f32::consts::TAU * clamped;
+        let segments = ((clamped * 64.0).ceil() as usize).max(8);
+
+        let mut points = Vec::with_capacity(segments + 1);
+        for i in 0..=segments {
+            let a = start_angle + sweep * (i as f32 / segments as f32);
+            points.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        }
+
+        // Glow lembut di belakang busur
+        painter.add(egui::Shape::line(
+            points.clone(),
+            Stroke::new(thickness + 3.5, with_alpha(active_color, 34)),
+        ));
+        // Busur utama
+        painter.add(egui::Shape::line(points, Stroke::new(thickness, active_color)));
+
+        // Ujung membulat (rounded caps)
+        let cap_r = thickness * 0.5;
+        let p_start = pos2(
+            center.x + radius * start_angle.cos(),
+            center.y + radius * start_angle.sin(),
+        );
+        let end_angle = start_angle + sweep;
+        let p_end = pos2(
+            center.x + radius * end_angle.cos(),
+            center.y + radius * end_angle.sin(),
+        );
+        painter.circle_filled(p_start, cap_r, active_color);
+        painter.circle_filled(p_end, cap_r, active_color);
+    }
+
+    // 3. Teks persentase di tengah Donut
+    painter.text(
+        pos2(center.x, center.y - 5.0),
+        Align2::CENTER_CENTER,
+        format!("{:.0}%", display_pct.clamp(0.0, 100.0)),
+        bold_font(16.0),
+        TEXT_PRIMARY,
+    );
+    painter.text(
+        pos2(center.x, center.y + 11.0),
+        Align2::CENTER_CENTER,
+        "terpakai",
+        egui::FontId::proportional(9.5),
+        TEXT_MUTED,
+    );
+}
+
+fn metric_mini_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+    accent: Color32,
+) {
+    inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(egui::RichText::new(title).size(11.0).color(TEXT_MUTED));
+        ui.label(
+            egui::RichText::new(value)
+                .font(mono_font(14.5))
+                .color(accent),
+        );
+        ui.label(egui::RichText::new(subtitle).size(10.5).color(TEXT_SECONDARY));
+    });
+}
+
+fn health_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(with_alpha(color, 26))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 90)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).font(bold_font(10.5)).color(color));
+        });
+}
+
+fn primary_cyan_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .font(bold_font(13.0))
+            .color(BG_CANVAS),
+    )
+    .fill(ACCENT_CYAN)
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(8))
+    .min_size(vec2(0.0, 34.0));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn subtle_accent_button(ui: &mut egui::Ui, label: &str, icon: IconKind, accent: Color32) -> bool {
+    icon_text_button(
+        ui,
+        label,
+        icon,
+        accent,
+        with_alpha(accent, 22),
+        with_alpha(accent, 90),
+        true,
+    )
+}
+
+fn subtle_button(ui: &mut egui::Ui, label: &str, icon: IconKind, enabled: bool) -> bool {
+    icon_text_button(
+        ui,
+        label,
+        icon,
+        if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+        BG_INSET,
+        BORDER_SUBTLE,
+        enabled,
+    )
+}
+
+fn icon_text_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: IconKind,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    enabled: bool,
+) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), bold_font(12.0), fg);
+    let desired = vec2(galley.size().x + 36.0, 30.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+
+    let fill = if enabled && resp.hovered() {
+        BG_CARD_HOVER
+    } else if !enabled {
+        BG_CARD
+    } else {
+        bg
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+
+    let icon_rect = egui::Rect::from_center_size(
+        pos2(rect.left() + 15.0, rect.center().y),
+        vec2(13.5, 13.5),
+    );
+    paint_icon(painter, icon_rect, icon, fg);
+    painter.galley(
+        pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::TRANSPARENT,
+    );
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
+}

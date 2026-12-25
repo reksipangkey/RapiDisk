@@ -1,0 +1,17 @@
+# Cargo build artifacts
+/target/
+
+# Debug symbols & editor temp files
+*.pdb
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local runtime configs if placed in workspace
+config.json
+history.json

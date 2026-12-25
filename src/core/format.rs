@@ -1,0 +1,213 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Format ukuran byte ke format manusiawi ala Indonesia (koma desimal, mis. `9,48 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    let raw = if bytes == 0 {
+        return "0 B".to_owned();
+    } else if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        if b >= 100.0 * MB {
+            format!("{:.1} MB", b / MB)
+        } else {
+            format!("{:.2} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        return format!("{bytes} B");
+    };
+
+    raw.replace('.', ",")
+}
+
+/// Format ukuran singkat untuk badge sidebar (mis. `4,2 GB`, `820 MB`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    let raw = if bytes == 0 {
+        return "0 B".to_owned();
+    } else if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        return format!("{bytes} B");
+    };
+
+    raw.replace('.', ",")
+}
+
+/// Format angka bulat dengan pemisah ribuan titik ala Indonesia (mis. `1.240`).
+pub fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &ch) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch as char);
+    }
+    out
+}
+
+/// Membuka folder atau drive di Windows Explorer.
+pub fn open_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Folder tidak ditemukan: {}", path.display()));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Gagal membuka Explorer: {e}"))
+}
+
+/// Membuka Windows Explorer dan langsung menyorot file/folder target (`explorer /select,<path>`).
+pub fn open_select_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Item tidak ditemukan: {}", path.display()));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Gagal membuka Explorer: {e}"))
+}
+
+/// Membuka jendela Recycle Bin Windows (`explorer.exe shell:RecycleBinFolder`).
+pub fn open_recycle_bin() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("shell:RecycleBinFolder")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Gagal membuka Recycle Bin: {e}"))
+}
+
+/// Membuka file (foto, video, dokumen, dll.) menggunakan aplikasi default Windows (`ShellExecuteW("open")`).
+#[cfg(windows)]
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !path.exists() {
+        return Err(format!("File tidak ditemukan: {}", path.display()));
+    }
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Gagal membuka file dengan aplikasi default (kode {}).",
+            res as isize
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_with_default_app(_path: &Path) -> Result<(), String> {
+    Err("Hanya didukung pada Windows.".to_owned())
+}
+
+/// Memformat durasi detik menjadi `MM:SS` atau `H:MM:SS`.
+pub fn format_duration_secs(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Memformat `SystemTime` menjadi string tanggal `YYYY-MM-DD HH:MM` (UTC+0/lokal sederhana tanpa crate waktu).
+pub fn format_system_time(st: SystemTime) -> String {
+    let Ok(dur) = st.duration_since(UNIX_EPOCH) else {
+        return "-".to_owned();
+    };
+    // Gunakan konversi tanggal sipil (Howard Hinnant algorithm) dari epoch detik
+    let total_secs = dur.as_secs() as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_bytes_indonesian() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1,5 KB");
+        assert_eq!(format_bytes(10 * 1024 * 1024), "10,00 MB");
+        assert_eq!(format_bytes(10_179_072_000), "9,48 GB");
+    }
+
+    #[test]
+    fn test_format_count() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_240), "1.240");
+        assert_eq!(format_count(1_234_567), "1.234.567");
+    }
+
+    #[test]
+    fn test_format_duration_secs() {
+        assert_eq!(format_duration_secs(45), "00:45");
+        assert_eq!(format_duration_secs(192), "03:12");
+        assert_eq!(format_duration_secs(3930), "1:05:30");
+    }
+}
