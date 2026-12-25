@@ -1,5 +1,6 @@
 # Cargo build artifacts
 /target/
+/installer/dist/
 
 # Debug symbols & editor temp files
 *.pdb

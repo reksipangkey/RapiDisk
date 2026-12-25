@@ -49,9 +49,13 @@ Aplikasi desktop Windows ringan berbasis **100% Pure Rust** (`eframe`/`egui` + W
 # Jalankan seluruh unit test (29 tests)
 cargo test
 
-# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe < 5 MB)
+# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5 MB)
 cargo build --release
+
+# (Opsional) Build Installer Windows (.exe) menggunakan Inno Setup 6
+iscc installer\rapidisk.iss
 ```
+Hasil installer tersimpan di `installer\dist\RapiDisk-v1.0.0-setup-x64.exe`.
 
 ---
 
