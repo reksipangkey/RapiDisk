@@ -8,6 +8,8 @@ use app::RapiDiskApp;
 use eframe::egui;
 use std::sync::Arc;
 
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rapidisk.png");
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -25,9 +27,20 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Membuat ikon jendela & taskbar RapiDisk secara prosedural (32x32 RGBA)
-/// agar menggantikan ikon bawaan `e` milik eframe.
+/// Memuat ikon jendela & taskbar RapiDisk dari aset PNG tersemat (`assets/rapidisk.png`),
+/// dengan fallback prosedural ringan jika dekode gagal.
 fn build_app_icon() -> egui::IconData {
+    if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+        let rgba_img = img.into_rgba8();
+        let (width, height) = rgba_img.dimensions();
+        return egui::IconData {
+            rgba: rgba_img.into_raw(),
+            width,
+            height,
+        };
+    }
+
+    // Fallback prosedural 32x32 RGBA
     let size: u32 = 32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32 - 1.0) * 0.5;
@@ -37,8 +50,6 @@ fn build_app_icon() -> egui::IconData {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-
-            // Latar kotak membulat gelap (#0E1118) + cincin cyan (#22D3EE) + titik tengah
             let ax = dx.abs();
             let ay = dy.abs();
             let r_box = 14.5_f32;
@@ -50,12 +61,10 @@ fn build_app_icon() -> egui::IconData {
             let idx = ((y * size + x) * 4) as usize;
             if sdf_box <= 0.5 {
                 let bg_alpha = (0.5 - sdf_box).clamp(0.0, 1.0);
-                // Base dark teal-obsidian (#102633)
                 let mut r = 16.0_f32;
                 let mut g = 38.0_f32;
                 let mut b = 51.0_f32;
 
-                // Cincin luar cyan (#22D3EE)
                 let ring_d = (dist - 8.5).abs();
                 if ring_d < 1.9 {
                     let t = (1.9 - ring_d).clamp(0.0, 1.0);
@@ -64,7 +73,6 @@ fn build_app_icon() -> egui::IconData {
                     b += (238.0_f32 - b) * t;
                 }
 
-                // Titik tengah cyan (#22D3EE)
                 if dist < 3.0 {
                     let t = (3.0 - dist).clamp(0.0, 1.0);
                     r += (34.0_f32 - r) * t;

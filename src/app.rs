@@ -157,6 +157,7 @@ pub struct RapiDiskApp {
     history_store: HistoryStore,
     history_ui: HistoryUiState,
     toasts: ToastManager,
+    brand_icon: Option<egui::TextureHandle>,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
 }
@@ -166,6 +167,17 @@ impl RapiDiskApp {
         let _loaded_fonts = setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
         apply_dark_titlebar(cc);
+
+        let brand_icon = image::load_from_memory(crate::APP_ICON_PNG).ok().map(|img| {
+            let rgba = img.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            cc.egui_ctx.load_texture(
+                "rapidisk_brand_icon",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
 
         let is_admin = elevation::is_elevated();
         let drives = list_drives();
@@ -205,6 +217,7 @@ impl RapiDiskApp {
             history_store,
             history_ui: HistoryUiState::default(),
             toasts: ToastManager::default(),
+            brand_icon,
             bg_tx,
             bg_rx,
         };
@@ -1041,7 +1054,13 @@ impl eframe::App for RapiDiskApp {
         };
 
         // 1. Sidebar Kiri
-        let sidebar_action = show_sidebar(ctx, &mut self.active_tab, self.is_admin, &badges);
+        let sidebar_action = show_sidebar(
+            ctx,
+            &mut self.active_tab,
+            self.is_admin,
+            &badges,
+            self.brand_icon.as_ref(),
+        );
         match sidebar_action {
             SidebarAction::None => {}
             SidebarAction::RequestAdminMode => {

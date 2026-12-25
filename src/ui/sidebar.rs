@@ -28,6 +28,7 @@ pub fn show_sidebar(
     active_tab: &mut NavTab,
     is_admin: bool,
     badges: &SidebarBadges,
+    brand_icon: Option<&egui::TextureHandle>,
 ) -> SidebarAction {
     let mut action = SidebarAction::None;
 
@@ -43,24 +44,36 @@ pub fn show_sidebar(
         .show(ctx, |ui| {
             // 1. Header Branding
             ui.horizontal(|ui| {
-                let (logo_rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                ui.painter().rect_filled(
-                    logo_rect,
-                    CornerRadius::same(8),
-                    with_alpha(ACCENT_CYAN, 28),
-                );
-                ui.painter().rect_stroke(
-                    logo_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 95)),
-                    StrokeKind::Inside,
-                );
-                paint_icon(
-                    ui.painter(),
-                    logo_rect.shrink(4.0),
-                    IconKind::BrandLogo,
-                    ACCENT_CYAN,
-                );
+                if let Some(tex) = brand_icon {
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    ui.painter().image(
+                        tex.id(),
+                        logo_rect,
+                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        logo_rect,
+                        CornerRadius::same(8),
+                        with_alpha(ACCENT_CYAN, 28),
+                    );
+                    ui.painter().rect_stroke(
+                        logo_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 95)),
+                        StrokeKind::Inside,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        logo_rect.shrink(4.0),
+                        IconKind::BrandLogo,
+                        ACCENT_CYAN,
+                    );
+                }
 
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
