@@ -5,7 +5,7 @@ use crate::core::drives::DriveInfo;
 use crate::core::history::HistoryStore;
 use crate::ui::analyzer_view::{show_analyzer_view, AnalyzerAction, AnalyzerState};
 use crate::ui::cleaner_view::{show_cleaner_content, CleanerAction, CleanerUiInputs};
-use crate::ui::dashboard::{show_dashboard, DashboardAction};
+use crate::ui::dashboard::{show_dashboard, DashboardAction, DashboardAnimState};
 use crate::ui::history_view::{show_history_view, HistoryAction, HistoryUiState};
 use crate::ui::maintenance_view::{
     show_maintenance_view, MaintenanceAction, MaintenanceUiState,
@@ -36,6 +36,7 @@ pub fn show_main_content(
     maintenance: &mut MaintenanceUiState,
     history_store: &HistoryStore,
     history_ui: &mut HistoryUiState,
+    dashboard_anim: &DashboardAnimState,
     selected_preview_norm: Option<&str>,
     is_admin: bool,
     is_scanning: bool,
@@ -68,7 +69,7 @@ pub fn show_main_content(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (pill_label, pill_color) = match active_tab {
-                        NavTab::Dashboard => ("RapiDisk v1.0", STATUS_EMERALD),
+                        NavTab::Dashboard => ("RapiDisk v1.1", STATUS_EMERALD),
                         NavTab::Cleaner => ("4 Grup Terkurasi", STATUS_EMERALD),
                         NavTab::Analyzer => ("Treemap & Preview", STATUS_EMERALD),
                         NavTab::Maintenance => ("DISM & Relokasi", ACCENT_CYAN),
@@ -91,6 +92,7 @@ pub fn show_main_content(
                             is_admin,
                             is_scanning,
                             history_store.total_reclaimed_bytes(),
+                            dashboard_anim,
                         );
                         if !matches!(act, DashboardAction::None) {
                             out = MainContentAction::Dashboard(act);

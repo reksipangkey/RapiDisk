@@ -191,7 +191,7 @@ pub fn show_sidebar(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        egui::RichText::new("v1.0")
+                                        egui::RichText::new("v1.1")
                                             .size(10.5)
                                             .color(TEXT_MUTED),
                                     );

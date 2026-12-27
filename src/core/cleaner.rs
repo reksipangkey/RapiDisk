@@ -674,18 +674,31 @@ pub fn file_size_on_disk(_path: &Path, fallback_len: u64) -> u64 {
 #[cfg(windows)]
 pub fn query_recycle_bin() -> (u64, u64) {
     use std::mem::size_of;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
-    let mut info = SHQUERYRBINFO {
-        cbSize: size_of::<SHQUERYRBINFO>() as u32,
-        i64Size: 0,
-        i64NumItems: 0,
-    };
-    let hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
-    if hr == 0 {
-        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
-    } else {
-        (0, 0)
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = co_hr >= 0;
+
+        let mut info = SHQUERYRBINFO {
+            cbSize: size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        let hr = SHQueryRecycleBinW(std::ptr::null(), &mut info);
+
+        if should_uninit {
+            CoUninitialize();
+        }
+
+        if hr == 0 {
+            (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
+        } else {
+            (0, 0)
+        }
     }
 }
 
@@ -694,29 +707,59 @@ pub fn query_recycle_bin() -> (u64, u64) {
     (0, 0)
 }
 
-/// Mengosongkan Recycle Bin Windows (`SHEmptyRecycleBinW`).
+/// Mengosongkan Recycle Bin Windows (`SHEmptyRecycleBinW`) dengan inisialisasi COM STA
+/// serta fallback per-drive agar kegagalan pada satu drive tidak menggagalkan drive lain.
 #[cfg(windows)]
 pub fn empty_recycle_bin() -> Result<(), String> {
+    use crate::core::drives::list_drives;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows_sys::Win32::UI::Shell::{
         SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     };
 
-    let hr = unsafe {
-        SHEmptyRecycleBinW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-        )
-    };
-    // S_OK (0) atau E_UNEXPECTED saat Recycle Bin sudah kosong
-    if hr == 0 {
-        Ok(())
-    } else {
-        let (size, count) = query_recycle_bin();
-        if size == 0 && count == 0 {
+    let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = co_hr >= 0;
+
+        let mut last_hr = SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags);
+
+        // Jika panggilan global gagal atau masih ada item tersisa, coba kosongkan tiap drive
+        let (rem_size, rem_count) = query_recycle_bin();
+        if last_hr != 0 || rem_size > 0 || rem_count > 0 {
+            for drv in list_drives() {
+                let root_wide: Vec<u16> = drv
+                    .root_path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let hr_drv = SHEmptyRecycleBinW(std::ptr::null_mut(), root_wide.as_ptr(), flags);
+                if hr_drv == 0 {
+                    last_hr = 0;
+                }
+            }
+        }
+
+        if should_uninit {
+            CoUninitialize();
+        }
+
+        let (final_size, final_count) = query_recycle_bin();
+        if final_size == 0 && final_count == 0 {
             Ok(())
+        } else if last_hr == 0 {
+            Err(format!(
+                "Masih tersisa {final_count} item di Recycle Bin (mungkin butuh Mode Admin atau sedang digunakan)."
+            ))
         } else {
-            Err(format!("SHEmptyRecycleBinW gagal (HRESULT 0x{:08X})", hr as u32))
+            Err(format!(
+                "Gagal mengosongkan Recycle Bin (HRESULT 0x{:08X}). Coba aktifkan Mode Admin.",
+                last_hr as u32
+            ))
         }
     }
 }
@@ -1003,9 +1046,18 @@ pub fn execute_clean(
             }
             CleanMode::RecycleBin | CleanMode::Permanent => {
                 if rb_items > 0 || rb_size > 0 {
-                    if empty_recycle_bin().is_ok() {
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(rb_size);
-                        report.files_processed = report.files_processed.saturating_add(rb_items);
+                    let res = empty_recycle_bin();
+                    let (after_size, after_items) = query_recycle_bin();
+                    let freed_bytes = rb_size.saturating_sub(after_size);
+                    let freed_items = rb_items.saturating_sub(after_items);
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(freed_bytes);
+                    report.files_processed = report.files_processed.saturating_add(freed_items);
+                    if let Err(err) = res {
+                        report.skipped_locked =
+                            report.skipped_locked.saturating_add(after_items.max(1));
+                        if report.locked_samples.len() < 20 {
+                            report.locked_samples.push(format!("Recycle Bin: {err}"));
+                        }
                     }
                 }
             }

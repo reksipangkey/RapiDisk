@@ -9,6 +9,70 @@ use crate::ui::theme::{
 };
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Margin, Sense, Stroke, StrokeKind};
 use std::path::PathBuf;
+use std::time::Instant;
+
+const ANIM_DURATION_SECS: f32 = 0.65;
+const STAGGER_STEP_SECS: f32 = 0.07;
+const MAX_STAGGER_SECS: f32 = 0.35;
+
+/// Kurva easing *cubic ease-out*: cepat di awal, melambat halus hingga berhenti presisi.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Menghitung jeda stagger per indeks kartu drive (dibatasi maks 350 ms).
+pub fn drive_stagger_delay(index: usize) -> f32 {
+    (index as f32 * STAGGER_STEP_SECS).min(MAX_STAGGER_SECS)
+}
+
+/// Status animasi masuk (*entrance*) untuk seluruh grafik dan KPI di Tab Dasbor.
+/// Hanya memicu repaint selama durasi animasi aktif agar CPU tetap 0% saat idle.
+pub struct DashboardAnimState {
+    started_at: Instant,
+}
+
+impl Default for DashboardAnimState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DashboardAnimState {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.started_at = Instant::now();
+    }
+
+    pub fn hero_factor(&self) -> f32 {
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        ease_out_cubic(elapsed / ANIM_DURATION_SECS)
+    }
+
+    pub fn drive_factor(&self, index: usize) -> f32 {
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let delay = drive_stagger_delay(index);
+        if elapsed <= delay {
+            0.0
+        } else {
+            ease_out_cubic((elapsed - delay) / ANIM_DURATION_SECS)
+        }
+    }
+
+    pub fn is_animating(&self, drive_count: usize) -> bool {
+        let max_delay = if drive_count == 0 {
+            0.0
+        } else {
+            drive_stagger_delay(drive_count - 1)
+        };
+        self.started_at.elapsed().as_secs_f32() < max_delay + ANIM_DURATION_SECS + 0.02
+    }
+}
 
 pub enum DashboardAction {
     None,
@@ -18,6 +82,7 @@ pub enum DashboardAction {
     AnalyzeDrive(PathBuf),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_dashboard(
     ui: &mut egui::Ui,
     drives: &[DriveInfo],
@@ -25,8 +90,14 @@ pub fn show_dashboard(
     is_admin: bool,
     is_scanning: bool,
     cumulative_reclaimed_bytes: u64,
+    anim: &DashboardAnimState,
 ) -> DashboardAction {
     let mut action = DashboardAction::None;
+
+    if anim.is_animating(drives.len()) {
+        ui.ctx().request_repaint();
+    }
+    let hero_t = anim.hero_factor();
 
     let safe_bytes: u64 = targets
         .iter()
@@ -92,10 +163,11 @@ pub fn show_dashboard(
                     }
                 });
 
+                let animated_total = ((total_cleanable as f64) * (hero_t as f64)).round() as u64;
                 let hero_value = if !any_scanned && is_scanning {
                     "Menghitung...".to_owned()
                 } else {
-                    format_bytes(total_cleanable)
+                    format_bytes(animated_total)
                 };
                 let hero_color = if total_cleanable > 0 {
                     TEXT_PRIMARY
@@ -135,39 +207,58 @@ pub fn show_dashboard(
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Pemecahan per Kategori + Total Dihemat Sesi Ini
+        // Bar Komposisi Tersegmentasi (Aman / Browser & Kreatif / Sistem) yang menyapu halus
+        let sys_color = if is_admin { STATUS_EMERALD } else { STATUS_ROSE };
+        paint_composition_bar(
+            ui,
+            &[
+                (safe_bytes, STATUS_EMERALD),
+                (browser_bytes, STATUS_AMBER),
+                (system_bytes, sys_color),
+            ],
+            hero_t,
+        );
+
+        ui.add_space(10.0);
+
+        // Pemecahan per Kategori + Total Pernah Dihemat (count-up halus)
+        let anim_safe = ((safe_bytes as f64) * (hero_t as f64)).round() as u64;
+        let anim_browser = ((browser_bytes as f64) * (hero_t as f64)).round() as u64;
+        let anim_system = ((system_bytes as f64) * (hero_t as f64)).round() as u64;
+        let anim_cumul = ((cumulative_reclaimed_bytes as f64) * (hero_t as f64)).round() as u64;
+
         ui.columns(4, |cols| {
             metric_mini_card(
                 &mut cols[0],
                 "Kategori Aman",
-                &format_bytes(safe_bytes),
+                &format_bytes(anim_safe),
                 &format!("{} file • 6 target", format_count(safe_files)),
                 STATUS_EMERALD,
             );
             metric_mini_card(
                 &mut cols[1],
                 "Browser & Kreatif",
-                &format_bytes(browser_bytes),
+                &format_bytes(anim_browser),
                 &format!("{} file • 5 target", format_count(browser_files)),
                 STATUS_AMBER,
             );
             metric_mini_card(
                 &mut cols[2],
                 "Sistem (Admin)",
-                &format_bytes(system_bytes),
+                &format_bytes(anim_system),
                 &if is_admin {
                     format!("{} file • Admin aktif", format_count(system_files))
                 } else {
                     format!("{} file • Perlu Admin", format_count(system_files))
                 },
-                if is_admin { STATUS_EMERALD } else { STATUS_ROSE },
+                sys_color,
             );
             metric_mini_card(
                 &mut cols[3],
                 "Total Pernah Dihemat",
-                &format_bytes(cumulative_reclaimed_bytes),
+                &format_bytes(anim_cumul),
                 "Kumulatif seluruh sesi (history.json)",
                 ACCENT_CYAN,
             );
@@ -233,10 +324,12 @@ pub fn show_dashboard(
             1
         };
 
-        for row in drives.chunks(col_count) {
+        for (row_idx, row) in drives.chunks(col_count).enumerate() {
             ui.columns(col_count, |cols| {
                 for (i, drive) in row.iter().enumerate() {
-                    if let Some(drv_act) = drive_card(&mut cols[i], drive) {
+                    let global_idx = row_idx * col_count + i;
+                    let factor = anim.drive_factor(global_idx);
+                    if let Some(drv_act) = drive_card(&mut cols[i], drive, factor) {
                         action = drv_act;
                     }
                 }
@@ -248,7 +341,7 @@ pub fn show_dashboard(
     action
 }
 
-fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo) -> Option<DashboardAction> {
+fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<DashboardAction> {
     let mut act = None;
     let health_color = match drive.health {
         DriveHealth::Healthy => STATUS_EMERALD,
@@ -298,12 +391,10 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo) -> Option<DashboardAction> {
 
         // Konten Utama: Donut Gauge di kiri + Detail Monospace di kanan
         ui.horizontal(|ui| {
-            let gauge_id = egui::Id::new(("drive_donut", &drive.letter));
-            let animated_pct =
-                ui.ctx()
-                    .animate_value_with_time(gauge_id, drive.used_percent / 100.0, 0.35);
+            let animated_ratio = (drive.used_percent / 100.0) * anim_factor;
+            let animated_pct = drive.used_percent * anim_factor;
 
-            paint_donut_gauge(ui, animated_pct, drive.used_percent, health_color);
+            paint_donut_gauge(ui, animated_ratio, animated_pct, health_color);
 
             ui.add_space(10.0);
 
@@ -552,4 +643,79 @@ fn icon_text_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     enabled && resp.clicked()
+}
+
+/// Bar komposisi horizontal tersegmentasi pada Hero Card (menyapu halus mengikuti `anim_t`).
+fn paint_composition_bar(ui: &mut egui::Ui, segments: &[(u64, Color32)], anim_t: f32) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 7.0), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::same(4), BG_INSET);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, with_alpha(BORDER_SUBTLE, 140)),
+        StrokeKind::Inside,
+    );
+
+    let total: u64 = segments.iter().map(|(v, _)| *v).sum();
+    if total == 0 || anim_t <= 0.005 {
+        return;
+    }
+
+    let inner = rect.shrink(1.0);
+    let active_total_w = inner.width() * anim_t.clamp(0.0, 1.0);
+    let mut cursor_x = inner.left();
+
+    for &(val, color) in segments {
+        if val == 0 {
+            continue;
+        }
+        let seg_w = ((val as f64 / total as f64) * active_total_w as f64) as f32;
+        if seg_w < 1.5 {
+            continue;
+        }
+        let right_x = (cursor_x + seg_w).min(inner.right());
+        let seg_rect = egui::Rect::from_min_max(
+            pos2(cursor_x, inner.top()),
+            pos2(right_x, inner.bottom()),
+        );
+        painter.rect_filled(seg_rect, CornerRadius::same(3), color);
+        cursor_x = right_x + 1.5;
+        if cursor_x >= inner.right() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ease_out_cubic_boundaries_and_monotonic() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(-0.5), 0.0);
+        assert_eq!(ease_out_cubic(1.5), 1.0);
+
+        let mid = ease_out_cubic(0.5);
+        assert!(mid > 0.5 && mid < 1.0, "ease-out harus lebih cepat di paruh awal: {mid}");
+
+        let mut prev = 0.0;
+        for step in 1..=20 {
+            let cur = ease_out_cubic(step as f32 / 20.0);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn test_stagger_delay_capped() {
+        assert_eq!(drive_stagger_delay(0), 0.0);
+        assert!((drive_stagger_delay(1) - 0.07).abs() < 1e-5);
+        assert!((drive_stagger_delay(2) - 0.14).abs() < 1e-5);
+        assert!((drive_stagger_delay(12) - MAX_STAGGER_SECS).abs() < 1e-5);
+    }
 }

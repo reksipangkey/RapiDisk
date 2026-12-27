@@ -21,7 +21,7 @@ use crate::core::relocate::{
 use crate::core::safety::{normalize_windows_path, validate_custom_target_dir};
 use crate::core::scanner::{
     delete_item_to_recycle_bin, scan_directory_parallel, ScanProgress, ScanResult,
-    LARGE_FILE_THRESHOLD_BYTES,
+    LARGE_FILE_THRESHOLD_BYTES, MAX_LARGE_FILES,
 };
 use crate::ui::analyzer_view::{
     show_analyzer_delete_modal, AnalyzerAction, AnalyzerState, PendingAnalyzerDelete,
@@ -30,7 +30,7 @@ use crate::ui::cleaner_view::{
     show_clean_report_modal, show_cleaner_sticky_bar, show_permanent_confirm_modal, CleanerAction,
     CleanerUiInputs,
 };
-use crate::ui::dashboard::DashboardAction;
+use crate::ui::dashboard::{DashboardAction, DashboardAnimState};
 use crate::ui::dwm::apply_dark_titlebar;
 use crate::ui::history_view::{HistoryAction, HistoryUiState};
 use crate::ui::icons::IconKind;
@@ -110,6 +110,11 @@ impl NavTab {
     }
 }
 
+enum AnalyzerScanMode {
+    FullRoot,
+    SubtreeInPlace { target_path: PathBuf },
+}
+
 enum BgEvent {
     ScanFinished {
         drives: Vec<DriveInfo>,
@@ -121,7 +126,12 @@ enum BgEvent {
         report: CleanReport,
     },
     AnalyzerFinished {
+        mode: AnalyzerScanMode,
         outcome: Result<ScanResult, String>,
+    },
+    AnalyzerDeleteFinished {
+        succeeded: Vec<PendingAnalyzerDelete>,
+        failed: Vec<(PendingAnalyzerDelete, String)>,
     },
     PreviewLoaded {
         request_id: u64,
@@ -156,6 +166,7 @@ pub struct RapiDiskApp {
     maintenance: MaintenanceUiState,
     history_store: HistoryStore,
     history_ui: HistoryUiState,
+    dashboard_anim: DashboardAnimState,
     toasts: ToastManager,
     brand_icon: Option<egui::TextureHandle>,
     bg_tx: Sender<BgEvent>,
@@ -216,6 +227,7 @@ impl RapiDiskApp {
             maintenance,
             history_store,
             history_ui: HistoryUiState::default(),
+            dashboard_anim: DashboardAnimState::new(),
             toasts: ToastManager::default(),
             brand_icon,
             bg_tx,
@@ -337,7 +349,7 @@ impl RapiDiskApp {
     }
 
     fn start_analyzer_scan(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.analyzer.is_scanning {
+        if self.analyzer.is_busy() {
             return;
         }
         if !path.exists() || !path.is_dir() {
@@ -348,11 +360,16 @@ impl RapiDiskApp {
             return;
         }
 
+        // Simpan hasil scan aktif saat ini ke cache sebelum memulai scan root baru
+        self.analyzer.store_current_in_cache();
+
         let progress = ScanProgress::new();
         self.analyzer.path_input = path.display().to_string();
         self.analyzer.is_scanning = true;
+        self.analyzer.scanning_label = Some(format!("Memindai penuh {}...", path.display()));
         self.analyzer.active_progress = Some(progress.clone());
         self.analyzer.nav_indices.clear();
+        self.analyzer.clear_selection();
         self.preview.close();
 
         let tx = self.bg_tx.clone();
@@ -360,9 +377,86 @@ impl RapiDiskApp {
 
         std::thread::spawn(move || {
             let outcome = scan_directory_parallel(path, progress, LARGE_FILE_THRESHOLD_BYTES);
-            let _ = tx.send(BgEvent::AnalyzerFinished { outcome });
+            let _ = tx.send(BgEvent::AnalyzerFinished {
+                mode: AnalyzerScanMode::FullRoot,
+                outcome,
+            });
             repaint_ctx.request_repaint();
         });
+    }
+
+    fn start_analyzer_subtree_rescan(&mut self, ctx: &egui::Context, target_path: PathBuf) {
+        if self.analyzer.is_busy() {
+            return;
+        }
+        if !target_path.exists() || !target_path.is_dir() {
+            self.toasts.error(
+                "Folder Tidak Ditemukan",
+                Some(format!("Folder mungkin sudah dihapus: {}", target_path.display())),
+            );
+            return;
+        }
+
+        let folder_name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target_path.display().to_string());
+
+        let progress = ScanProgress::new();
+        self.analyzer.is_scanning = true;
+        self.analyzer.scanning_label = Some(format!("Memindai ulang folder {folder_name}..."));
+        self.analyzer.active_progress = Some(progress.clone());
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let scan_target = target_path.clone();
+
+        std::thread::spawn(move || {
+            let outcome = scan_directory_parallel(scan_target, progress, LARGE_FILE_THRESHOLD_BYTES);
+            let _ = tx.send(BgEvent::AnalyzerFinished {
+                mode: AnalyzerScanMode::SubtreeInPlace { target_path },
+                outcome,
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn select_drive_pill(&mut self, root_path: PathBuf) {
+        if self.analyzer.is_busy() {
+            return;
+        }
+        let target_norm = normalize_windows_path(&root_path);
+
+        // Jika sudah berada di drive yang sama, cukup pastikan path_input bersih
+        if let Some(curr) = &self.analyzer.result {
+            if normalize_windows_path(&curr.root.path) == target_norm {
+                self.analyzer.path_input = root_path.display().to_string();
+                return;
+            }
+        }
+
+        // Simpan drive aktif saat ini ke cache sebelum berpindah
+        self.analyzer.store_current_in_cache();
+        self.analyzer.path_input = root_path.display().to_string();
+        self.analyzer.clear_selection();
+
+        if let Some(cached) = self.analyzer.scan_cache.get(&target_norm).cloned() {
+            let age_secs = cached.result.scanned_at.elapsed().as_secs();
+            let age_str = if age_secs < 60 {
+                format!("{age_secs} dtk lalu")
+            } else {
+                format!("{} mnt lalu", age_secs / 60)
+            };
+            self.analyzer.result = Some(cached.result);
+            self.analyzer.nav_indices = cached.nav_indices;
+            self.analyzer.anim.restart();
+            self.preview.close();
+            self.toasts.info(
+                format!("Dimuat dari Cache ({})", root_path.display()),
+                Some(format!("Dipindai {age_str}. Klik \"Pindai Ulang Drive\" untuk memperbarui.")),
+            );
+        }
     }
 
     fn cancel_analyzer_scan(&mut self) {
@@ -505,67 +599,190 @@ impl RapiDiskApp {
                 }
             }
             PreviewAction::RequestDelete(item) => {
-                self.analyzer.pending_delete = Some(item);
+                self.analyzer.pending_delete = Some(vec![item]);
             }
         }
     }
 
-    fn execute_analyzer_delete(&mut self, ctx: &egui::Context, item: PendingAnalyzerDelete) {
+    fn start_analyzer_delete_batch(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<PendingAnalyzerDelete>,
+    ) {
+        if items.is_empty() || self.analyzer.is_busy() {
+            return;
+        }
+        self.analyzer.is_deleting = true;
         let wl = self.config.whitelist_paths();
-        match delete_item_to_recycle_bin(&item.path, &wl) {
-            Ok(()) => {
-                let norm = normalize_windows_path(&item.path);
-                let deleted_was_previewed = self
-                    .preview
-                    .selected_path
-                    .as_ref()
-                    .map(|p| normalize_windows_path(p) == norm)
-                    .unwrap_or(false);
-                if let Some(res) = &mut self.analyzer.result {
-                    res.root.remove_by_norm_path(&norm);
-                    res.large_files
-                        .retain(|f| normalize_windows_path(&f.path) != norm);
-                    let mut cursor = &res.root;
-                    let mut valid_len = 0;
-                    for &idx in &self.analyzer.nav_indices {
-                        if let Some(next) = cursor.children.get(idx) {
-                            cursor = next;
-                            valid_len += 1;
-                        } else {
-                            break;
-                        }
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
+            for item in items {
+                match delete_item_to_recycle_bin(&item.path, &wl) {
+                    Ok(()) => succeeded.push(item),
+                    Err(err) => failed.push((item, err)),
+                }
+            }
+            let _ = tx.send(BgEvent::AnalyzerDeleteFinished { succeeded, failed });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn finish_analyzer_delete_batch(
+        &mut self,
+        ctx: &egui::Context,
+        succeeded: Vec<PendingAnalyzerDelete>,
+        failed: Vec<(PendingAnalyzerDelete, String)>,
+    ) {
+        self.analyzer.is_deleting = false;
+
+        if !succeeded.is_empty() {
+            let deleted_norms: Vec<String> = succeeded
+                .iter()
+                .map(|item| normalize_windows_path(&item.path))
+                .collect();
+
+            let preview_was_deleted = self
+                .preview
+                .selected_path
+                .as_ref()
+                .map(|p| {
+                    let p_norm = normalize_windows_path(p);
+                    deleted_norms.iter().any(|d| d == &p_norm)
+                })
+                .unwrap_or(false);
+
+            if let Some(res) = &mut self.analyzer.result {
+                // Simpan path folder yang sedang dibuka sebelum pengurutan ulang `children`
+                let mut stay_dir = res
+                    .root
+                    .resolve_path_indices(&self.analyzer.nav_indices)
+                    .path
+                    .clone();
+
+                for norm in &deleted_norms {
+                    res.root.remove_by_norm_path(norm);
+                }
+                res.large_files.retain(|f| {
+                    let f_norm = normalize_windows_path(&f.path);
+                    !deleted_norms.iter().any(|d| d == &f_norm)
+                });
+
+                // Cari ulang indeks terbaru untuk folder yang sama (atau parent terdekat jika folder itu sendiri dihapus)
+                let mut resolved_indices = None;
+                loop {
+                    let stay_norm = normalize_windows_path(&stay_dir);
+                    if let Some(found) = res.root.find_indices_by_norm_path(&stay_norm) {
+                        resolved_indices = Some(found);
+                        break;
                     }
-                    self.analyzer.nav_indices.truncate(valid_len);
+                    if let Some(parent) = stay_dir.parent() {
+                        stay_dir = parent.to_path_buf();
+                    } else {
+                        break;
+                    }
                 }
+                self.analyzer.nav_indices = resolved_indices.unwrap_or_default();
+            }
 
-                if deleted_was_previewed {
-                    self.preview.close();
+            for norm in &deleted_norms {
+                self.analyzer.selected_paths.remove(norm);
+            }
+            self.analyzer.last_selected_row = None;
+
+            // Sinkronkan juga cache agar tidak menyimpan file yang sudah dihapus
+            self.analyzer.store_current_in_cache();
+
+            if preview_was_deleted {
+                self.preview.close();
+            }
+
+            let total_bytes: u64 = succeeded.iter().map(|i| i.size_on_disk).sum();
+            let ok_count = succeeded.len() as u64;
+            let fail_count = failed.len() as u64;
+
+            let title = if succeeded.len() == 1 {
+                format!("Hapus {}", succeeded[0].name)
+            } else {
+                format!("Hapus {} item (Analisis Disk)", succeeded.len())
+            };
+            let summary = if failed.is_empty() {
+                "Dipindahkan ke Recycle Bin dari Tab Analisis Disk.".to_owned()
+            } else {
+                format!(
+                    "{ok_count} item dipindahkan ke Recycle Bin • {fail_count} item gagal/terkunci."
+                )
+            };
+            let mut details: Vec<String> = succeeded
+                .iter()
+                .take(8)
+                .map(|i| i.path.display().to_string())
+                .collect();
+            if succeeded.len() > 8 {
+                details.push(format!("... dan {} item lainnya", succeeded.len() - 8));
+            }
+            for (item, err) in failed.iter().take(4) {
+                details.push(format!("Gagal ({}): {err}", item.name));
+            }
+
+            self.record_history(
+                HistoryKind::AnalyzerDelete,
+                title,
+                summary,
+                total_bytes,
+                ok_count,
+                fail_count,
+                details,
+            );
+
+            if failed.is_empty() {
+                if succeeded.len() == 1 {
+                    self.toasts.success(
+                        "Dipindahkan ke Recycle Bin",
+                        Some(format!(
+                            "{} ({}) berhasil dipindahkan.",
+                            succeeded[0].name,
+                            format_bytes(total_bytes)
+                        )),
+                    );
+                } else {
+                    self.toasts.success(
+                        "Dipindahkan ke Recycle Bin",
+                        Some(format!(
+                            "{} item ({}) berhasil dipindahkan.",
+                            succeeded.len(),
+                            format_bytes(total_bytes)
+                        )),
+                    );
                 }
-
-                self.record_history(
-                    HistoryKind::AnalyzerDelete,
-                    format!("Hapus {}", item.name),
-                    "Dipindahkan ke Recycle Bin dari Tab Analisis Disk.".to_owned(),
-                    item.size_on_disk,
-                    1,
-                    0,
-                    vec![item.path.display().to_string()],
-                );
-
-                self.toasts.success(
-                    "Dipindahkan ke Recycle Bin",
+            } else {
+                self.toasts.warning(
+                    "Sebagian Item Dipindahkan",
                     Some(format!(
-                        "{} ({}) berhasil dipindahkan.",
-                        item.name,
-                        format_bytes(item.size_on_disk)
+                        "{} item ({}) berhasil • {} item gagal/terkunci.",
+                        succeeded.len(),
+                        format_bytes(total_bytes),
+                        failed.len()
                     )),
                 );
-                self.start_background_scan(ctx, false);
             }
-            Err(err) => {
-                self.toasts
-                    .error("Gagal Memindahkan ke Recycle Bin", Some(err));
-            }
+            self.start_background_scan(ctx, false);
+        } else if !failed.is_empty() {
+            let msg = if failed.len() == 1 {
+                failed[0].1.clone()
+            } else {
+                format!(
+                    "{} item gagal dipindahkan (contoh: {} — {}).",
+                    failed.len(),
+                    failed[0].0.name,
+                    failed[0].1
+                )
+            };
+            self.toasts
+                .error("Gagal Memindahkan ke Recycle Bin", Some(msg));
         }
     }
 
@@ -593,6 +810,9 @@ impl RapiDiskApp {
                     }
 
                     let total_bytes: u64 = self.targets.iter().map(|t| t.size_bytes).sum();
+                    if self.active_tab == NavTab::Dashboard {
+                        self.dashboard_anim.restart();
+                    }
                     if notify_toast {
                         self.toasts.success(
                             "Pemindaian Selesai",
@@ -676,36 +896,103 @@ impl RapiDiskApp {
                     }
                     self.active_report = Some(report);
                 }
-                BgEvent::AnalyzerFinished { outcome } => {
+                BgEvent::AnalyzerFinished { mode, outcome } => {
                     self.analyzer.is_scanning = false;
+                    self.analyzer.scanning_label = None;
                     self.analyzer.active_progress = None;
                     match outcome {
-                        Ok(res) => {
-                            let cancelled = res.was_cancelled;
-                            let total = format_bytes(res.root.size_on_disk);
-                            let files = format_count(res.root.file_count);
-                            let secs = res.elapsed_secs;
-                            self.analyzer.result = Some(res);
-                            self.analyzer.nav_indices.clear();
+                        Ok(res) => match mode {
+                            AnalyzerScanMode::FullRoot => {
+                                let cancelled = res.was_cancelled;
+                                let total = format_bytes(res.root.size_on_disk);
+                                let files = format_count(res.root.file_count);
+                                let secs = res.elapsed_secs;
+                                self.analyzer.result = Some(res);
+                                self.analyzer.nav_indices.clear();
+                                self.analyzer.anim.restart();
+                                self.analyzer.store_current_in_cache();
 
-                            if cancelled {
-                                self.toasts.warning(
-                                    "Analisis Dibatalkan",
-                                    Some(format!(
-                                        "Hasil parsial ditampilkan ({total}, {files} file)."
-                                    )),
-                                );
-                            } else {
-                                self.toasts.success(
-                                    "Analisis Disk Selesai",
-                                    Some(format!("{total} ({files} file) dalam {secs:.1} dtk.")),
-                                );
+                                if cancelled {
+                                    self.toasts.warning(
+                                        "Analisis Dibatalkan",
+                                        Some(format!(
+                                            "Hasil parsial ditampilkan ({total}, {files} file)."
+                                        )),
+                                    );
+                                } else {
+                                    self.toasts.success(
+                                        "Analisis Disk Selesai",
+                                        Some(format!("{total} ({files} file) dalam {secs:.2} dtk.")),
+                                    );
+                                }
                             }
-                        }
+                            AnalyzerScanMode::SubtreeInPlace { target_path } => {
+                                let target_norm = normalize_windows_path(&target_path);
+                                let folder_name = res.root.name.clone();
+                                let sub_total = format_bytes(res.root.size_on_disk);
+                                let sub_files = format_count(res.root.file_count);
+                                let secs = res.elapsed_secs;
+                                let cancelled = res.was_cancelled;
+
+                                if let Some(existing) = &mut self.analyzer.result {
+                                    let stay_dir = existing
+                                        .root
+                                        .resolve_path_indices(&self.analyzer.nav_indices)
+                                        .path
+                                        .clone();
+                                    let replaced = existing
+                                        .root
+                                        .replace_subtree_by_norm_path(&target_norm, res.root);
+                                    if replaced {
+                                        existing.large_files = existing.root.collect_large_files(
+                                            LARGE_FILE_THRESHOLD_BYTES,
+                                            MAX_LARGE_FILES,
+                                        );
+                                        existing.elapsed_secs = secs;
+                                        existing.was_cancelled = cancelled;
+                                        existing.scanned_at = std::time::Instant::now();
+
+                                        // Pastikan posisi folder tetap identik meski urutan ukuran berubah
+                                        let stay_norm = normalize_windows_path(&stay_dir);
+                                        if let Some(new_idx) =
+                                            existing.root.find_indices_by_norm_path(&stay_norm)
+                                        {
+                                            self.analyzer.nav_indices = new_idx;
+                                        }
+                                    }
+                                    self.analyzer.anim.restart();
+                                    self.analyzer.store_current_in_cache();
+                                } else {
+                                    self.analyzer.result = Some(res);
+                                    self.analyzer.nav_indices.clear();
+                                    self.analyzer.anim.restart();
+                                    self.analyzer.store_current_in_cache();
+                                }
+
+                                if cancelled {
+                                    self.toasts.warning(
+                                        format!("Pindai Folder {folder_name} Dibatalkan"),
+                                        Some(format!(
+                                            "Hasil parsial diterapkan ({sub_total}, {sub_files} file)."
+                                        )),
+                                    );
+                                } else {
+                                    self.toasts.success(
+                                        format!("Folder {folder_name} Diperbarui"),
+                                        Some(format!(
+                                            "{sub_total} ({sub_files} file) dalam {secs:.2} dtk."
+                                        )),
+                                    );
+                                }
+                            }
+                        },
                         Err(err) => {
                             self.toasts.error("Gagal Memindai Disk", Some(err));
                         }
                     }
+                }
+                BgEvent::AnalyzerDeleteFinished { succeeded, failed } => {
+                    self.finish_analyzer_delete_batch(ctx, succeeded, failed);
                 }
                 BgEvent::PreviewLoaded { request_id, data } => {
                     self.preview.apply_loaded(ctx, request_id, data);
@@ -868,8 +1155,14 @@ impl RapiDiskApp {
     fn handle_analyzer_action(&mut self, ctx: &egui::Context, action: AnalyzerAction) {
         match action {
             AnalyzerAction::None => {}
-            AnalyzerAction::StartScan(path) => {
+            AnalyzerAction::StartFullScan(path) => {
                 self.start_analyzer_scan(ctx, path);
+            }
+            AnalyzerAction::RescanSubtree(target_path) => {
+                self.start_analyzer_subtree_rescan(ctx, target_path);
+            }
+            AnalyzerAction::SelectDrivePill(root_path) => {
+                self.select_drive_pill(root_path);
             }
             AnalyzerAction::CancelScan => {
                 self.cancel_analyzer_scan();
@@ -895,7 +1188,12 @@ impl RapiDiskApp {
                 self.open_file_preview(ctx, path);
             }
             AnalyzerAction::RequestDelete(item) => {
-                self.analyzer.pending_delete = Some(item);
+                self.analyzer.pending_delete = Some(vec![item]);
+            }
+            AnalyzerAction::RequestDeleteBatch(items) => {
+                if !items.is_empty() {
+                    self.analyzer.pending_delete = Some(items);
+                }
             }
         }
     }
@@ -953,7 +1251,11 @@ impl RapiDiskApp {
                         self.start_background_scan(ctx, false);
                     }
                     Err(err) => {
+                        let (rem_sz, rem_cnt) = query_recycle_bin();
+                        self.maintenance.recycle_bin_size = rem_sz;
+                        self.maintenance.recycle_bin_items = rem_cnt;
                         self.toasts.error("Gagal Mengosongkan Recycle Bin", Some(err));
+                        self.start_background_scan(ctx, false);
                     }
                 }
             }
@@ -1053,7 +1355,8 @@ impl eframe::App for RapiDiskApp {
             history_count: self.history_store.entries.len(),
         };
 
-        // 1. Sidebar Kiri
+        // 1. Sidebar Kiri (picu ulang animasi Dasbor bila berpindah masuk ke Tab Dasbor)
+        let prev_tab = self.active_tab;
         let sidebar_action = show_sidebar(
             ctx,
             &mut self.active_tab,
@@ -1061,6 +1364,12 @@ impl eframe::App for RapiDiskApp {
             &badges,
             self.brand_icon.as_ref(),
         );
+        if prev_tab != NavTab::Dashboard && self.active_tab == NavTab::Dashboard {
+            self.dashboard_anim.restart();
+        }
+        if prev_tab != NavTab::Analyzer && self.active_tab == NavTab::Analyzer {
+            self.analyzer.anim.restart();
+        }
         match sidebar_action {
             SidebarAction::None => {}
             SidebarAction::RequestAdminMode => {
@@ -1071,28 +1380,31 @@ impl eframe::App for RapiDiskApp {
             }
         }
 
-        // Pintasan keyboard untuk Panel Preview & Lightbox di Tab Analisis Disk
-        if self.active_tab == NavTab::Analyzer
-            && self.preview.is_open
-            && !ctx.wants_keyboard_input()
-        {
-            let (esc, left, right) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::ArrowLeft),
-                    i.key_pressed(egui::Key::ArrowRight),
-                )
-            });
-            if esc {
-                if self.preview.lightbox_open {
-                    self.preview.lightbox_open = false;
-                } else {
-                    self.preview.close();
+        // Pintasan keyboard untuk Panel Preview, Lightbox, & Bersihkan Seleksi di Tab Analisis Disk
+        if self.active_tab == NavTab::Analyzer && !ctx.wants_keyboard_input() {
+            if self.preview.is_open {
+                let (esc, left, right) = ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Escape),
+                        i.key_pressed(egui::Key::ArrowLeft),
+                        i.key_pressed(egui::Key::ArrowRight),
+                    )
+                });
+                if esc {
+                    if self.preview.lightbox_open {
+                        self.preview.lightbox_open = false;
+                    } else {
+                        self.preview.close();
+                    }
+                } else if left {
+                    self.navigate_preview(ctx, -1);
+                } else if right {
+                    self.navigate_preview(ctx, 1);
                 }
-            } else if left {
-                self.navigate_preview(ctx, -1);
-            } else if right {
-                self.navigate_preview(ctx, 1);
+            } else if !self.analyzer.selected_paths.is_empty()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.analyzer.clear_selection();
             }
         }
 
@@ -1142,6 +1454,7 @@ impl eframe::App for RapiDiskApp {
             &mut self.maintenance,
             &self.history_store,
             &mut self.history_ui,
+            &self.dashboard_anim,
             selected_preview_norm.as_deref(),
             self.is_admin,
             self.is_scanning,
@@ -1193,11 +1506,11 @@ impl eframe::App for RapiDiskApp {
             self.start_background_clean(ctx, CleanMode::Permanent);
         }
 
-        // 5. Modal Konfirmasi Hapus Item Analisis Disk ke Recycle Bin
-        if let Some(confirmed_item) =
+        // 5. Modal Konfirmasi Hapus Item Analisis Disk ke Recycle Bin (Tunggal / Massal)
+        if let Some(confirmed_items) =
             show_analyzer_delete_modal(ctx, &mut self.analyzer.pending_delete)
         {
-            self.execute_analyzer_delete(ctx, confirmed_item);
+            self.start_analyzer_delete_batch(ctx, confirmed_items);
         }
 
         // 6. Modal Hasil Simulasi / Pembersihan

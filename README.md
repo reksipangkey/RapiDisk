@@ -17,6 +17,7 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
   <a href="#download"><b>Installer &amp; Portable</b></a> &nbsp;·&nbsp;
   <a href="#preview">Preview</a> &nbsp;·&nbsp;
   <a href="#cara-build-windows-x86_64">Cara Build</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
   <a href="docs/PRD.md">Dokumentasi</a>
 </p>
 
@@ -106,18 +107,19 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
 
 ### Perintah
 ```powershell
-# Jalankan seluruh unit test (29 tests)
+# Jalankan seluruh unit test (35 tests)
 cargo test
 
 # Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5 MB)
 cargo build --release
 
 # (Opsional) Build Installer Windows (.exe) menggunakan Inno Setup 6
-iscc installer\rapidisk.iss
+iscc /DMyAppVersion=1.1.0 installer\rapidisk.iss
 ```
-Hasil installer tersimpan di `installer\dist\RapiDisk-v1.0.0-setup-x64.exe`.
+Hasil installer tersimpan di `installer\dist\RapiDisk-v1.1.0-setup-x64.exe`.
 
 ---
 
 ## Dokumentasi
+- Riwayat perubahan tiap rilis tersedia di [CHANGELOG.md](CHANGELOG.md).
 - Spesifikasi produk & roadmap lengkap tersedia di [docs/PRD.md](docs/PRD.md).

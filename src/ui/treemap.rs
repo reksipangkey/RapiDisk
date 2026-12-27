@@ -1,13 +1,85 @@
 use crate::core::format::{format_bytes, format_count};
 use crate::core::safety::normalize_windows_path;
 use crate::core::scanner::DiskNode;
+use crate::ui::dashboard::ease_out_cubic;
 use crate::ui::theme::{
     bold_font, mono_font, with_alpha, ACCENT_CYAN, BG_CARD, BG_INSET, BORDER_SUBTLE, STATUS_AMBER,
     STATUS_EMERALD, STATUS_ROSE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind};
+use std::time::Instant;
 
 const MAX_TREEMAP_TILES: usize = 42;
+const TILE_ANIM_DURATION_SECS: f32 = 0.36;
+const TILE_STAGGER_SECS: f32 = 0.012;
+const TILE_MAX_STAGGER_SECS: f32 = 0.16;
+const BAR_ANIM_DURATION_SECS: f32 = 0.42;
+const BAR_STAGGER_SECS: f32 = 0.014;
+const BAR_MAX_STAGGER_SECS: f32 = 0.18;
+
+/// Status animasi masuk (*Zoom-Pop + Stagger*) untuk Treemap & Ranked Horizontal Bars.
+/// Hanya memicu repaint selama durasi animasi aktif agar CPU tetap 0% saat idle.
+pub struct TreemapAnimState {
+    started_at: Instant,
+}
+
+impl Default for TreemapAnimState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TreemapAnimState {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.started_at = Instant::now();
+    }
+
+    pub fn tile_stagger_delay(tile_idx: usize) -> f32 {
+        (tile_idx as f32 * TILE_STAGGER_SECS).min(TILE_MAX_STAGGER_SECS)
+    }
+
+    pub fn tile_factor(&self, tile_idx: usize) -> f32 {
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let delay = Self::tile_stagger_delay(tile_idx);
+        if elapsed <= delay {
+            0.0
+        } else {
+            ease_out_cubic((elapsed - delay) / TILE_ANIM_DURATION_SECS)
+        }
+    }
+
+    pub fn bar_factor(&self, row_idx: usize) -> f32 {
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let delay = (row_idx as f32 * BAR_STAGGER_SECS).min(BAR_MAX_STAGGER_SECS);
+        if elapsed <= delay {
+            0.0
+        } else {
+            ease_out_cubic((elapsed - delay) / BAR_ANIM_DURATION_SECS)
+        }
+    }
+
+    pub fn is_animating(&self, item_count: usize) -> bool {
+        let max_tile_delay = if item_count == 0 {
+            0.0
+        } else {
+            Self::tile_stagger_delay(item_count.saturating_sub(1))
+        };
+        let max_bar_delay = if item_count == 0 {
+            0.0
+        } else {
+            ((item_count.saturating_sub(1)) as f32 * BAR_STAGGER_SECS).min(BAR_MAX_STAGGER_SECS)
+        };
+        let total_window =
+            (max_tile_delay + TILE_ANIM_DURATION_SECS).max(max_bar_delay + BAR_ANIM_DURATION_SECS);
+        self.started_at.elapsed().as_secs_f32() < total_window + 0.02
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreemapClick {
@@ -42,7 +114,7 @@ pub struct TreemapTile {
     pub color: Color32,
 }
 
-/// Menggambar Interactive Squarified Treemap via `egui::Painter`.
+/// Menggambar Interactive Squarified Treemap via `egui::Painter` dengan animasi Zoom-Pop + Stagger.
 /// Mengembalikan `TreemapClick::DrillDownDir(idx)` saat kotak folder diklik,
 /// atau `TreemapClick::PreviewFile(idx)` saat kotak file diklik.
 pub fn show_squarified_treemap(
@@ -50,6 +122,7 @@ pub fn show_squarified_treemap(
     node: &DiskNode,
     height: f32,
     selected_file_norm: Option<&str>,
+    anim: &TreemapAnimState,
 ) -> Option<TreemapClick> {
     let available_w = ui.available_width().max(260.0);
     let (canvas_rect, _) = ui.allocate_exact_size(vec2(available_w, height), Sense::hover());
@@ -76,18 +149,31 @@ pub fn show_squarified_treemap(
     }
 
     let tiles = build_treemap_tiles(node, inner_bounds);
+    if anim.is_animating(tiles.len()) {
+        ui.ctx().request_repaint();
+    }
+
     let mut click_event: Option<TreemapClick> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_tile: Option<&TreemapTile> = None;
 
     for (tile_idx, tile) in tiles.iter().enumerate() {
-        let draw_rect = tile.rect.shrink(1.5);
-        if draw_rect.width() < 2.0 || draw_rect.height() < 2.0 {
+        let base_rect = tile.rect.shrink(1.5);
+        if base_rect.width() < 2.0 || base_rect.height() < 2.0 {
             continue;
         }
 
+        let t = anim.tile_factor(tile_idx);
+        if t <= 0.005 {
+            continue;
+        }
+
+        // Skala Zoom-Pop halus 86% -> 100% dari pusat kotak
+        let scale = 0.86 + 0.14 * t;
+        let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
+
         let is_hovered = pointer_pos
-            .map(|p| draw_rect.contains(p))
+            .map(|p| base_rect.contains(p))
             .unwrap_or(false);
         if is_hovered {
             hovered_tile = Some(tile);
@@ -110,7 +196,7 @@ pub fn show_squarified_treemap(
         } else {
             Sense::hover()
         };
-        let resp = ui.interact(draw_rect, tile_id, sense);
+        let resp = ui.interact(base_rect, tile_id, sense);
         if resp.hovered() && tile.child_index.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -124,21 +210,25 @@ pub fn show_squarified_treemap(
             }
         }
 
-        let fill_alpha = if is_hovered || is_selected_file { 235 } else { 185 };
+        // Transisi hover halus menggunakan animate_bool
+        let hover_t = ui
+            .ctx()
+            .animate_bool(tile_id.with("hover_glow"), is_hovered || is_selected_file);
+
+        let target_alpha = 185.0 + 53.0 * hover_t;
+        let fill_alpha = (target_alpha * t).clamp(0.0, 255.0) as u8;
         let fill = with_alpha(tile.color, fill_alpha);
-        let border_color = if is_selected_file {
+
+        let border_base = if is_selected_file {
             ACCENT_CYAN
-        } else if is_hovered {
-            TEXT_PRIMARY
         } else {
-            with_alpha(tile.color, 255)
+            lerp_color(tile.color, TEXT_PRIMARY, hover_t * 0.85)
         };
+        let border_color = with_alpha(border_base, (255.0 * t).clamp(0.0, 255.0) as u8);
         let border_w = if is_selected_file {
             2.2_f32
-        } else if is_hovered {
-            1.6_f32
         } else {
-            1.0_f32
+            1.0_f32 + 0.7_f32 * hover_t
         };
 
         painter.rect_filled(draw_rect, CornerRadius::same(5), fill);
@@ -149,8 +239,9 @@ pub fn show_squarified_treemap(
             StrokeKind::Inside,
         );
 
-        // Gambar label & ukuran jika kotak cukup lega (dengan clip rect ketat agar tidak meluber)
-        if draw_rect.width() >= 54.0 && draw_rect.height() >= 28.0 {
+        // Gambar label & ukuran jika kotak cukup lega (fade-in halus mengikuti `t`)
+        let text_alpha = ((t - 0.15) / 0.85).clamp(0.0, 1.0);
+        if text_alpha > 0.02 && draw_rect.width() >= 54.0 && draw_rect.height() >= 28.0 {
             let clip = painter.with_clip_rect(draw_rect.shrink(5.0));
             let text_pos = pos2(draw_rect.left() + 7.0, draw_rect.top() + 6.0);
             let title_text = if tile.is_sparse {
@@ -163,7 +254,7 @@ pub fn show_squarified_treemap(
                 Align2::LEFT_TOP,
                 title_text,
                 bold_font(11.5),
-                TEXT_PRIMARY,
+                with_alpha(TEXT_PRIMARY, (255.0 * text_alpha) as u8),
             );
 
             if draw_rect.height() >= 44.0 {
@@ -182,7 +273,7 @@ pub fn show_squarified_treemap(
                     Align2::LEFT_TOP,
                     sub,
                     mono_font(10.5),
-                    with_alpha(TEXT_PRIMARY, 215),
+                    with_alpha(TEXT_PRIMARY, (215.0 * text_alpha) as u8),
                 );
             }
         }
@@ -275,6 +366,14 @@ pub fn show_squarified_treemap(
     }
 
     click_event
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8;
+    Color32::from_rgb(r, g, bl)
 }
 
 fn tooltip_kv(ui: &mut egui::Ui, k: &str, v: &str, color: Color32) {
@@ -490,5 +589,12 @@ mod tests {
             (total_area - expected_area).abs() < 5.0,
             "Total area mismatch: got {total_area}, expected {expected_area}"
         );
+    }
+
+    #[test]
+    fn test_treemap_anim_stagger_capped() {
+        assert_eq!(TreemapAnimState::tile_stagger_delay(0), 0.0);
+        assert!((TreemapAnimState::tile_stagger_delay(5) - 0.06).abs() < 1e-5);
+        assert!((TreemapAnimState::tile_stagger_delay(40) - TILE_MAX_STAGGER_SECS).abs() < 1e-5);
     }
 }
