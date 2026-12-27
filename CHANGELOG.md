@@ -10,6 +10,21 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.3.0] - 2026-12-27
+
+### Ditambahkan
+- **Pembersih Dinamis Berbasis Hasil Temuan Scan & Kartu Expandable per Lokasi:**
+  - Deteksi dinamis lintas PC pada setiap pemindaian: memindai otomatis folder pembaruan `*-updater` & `SquirrelTemp` di `%LOCALAPPDATA%`, cache GPU sesuai vendor yang terpasang (**NVIDIA**, **AMD**, **Intel**, **DirectX**), developer caches (**npm**, **pnpm**, **pip**, **Yarn**, **uv**, **NuGet**, **Go**, **Bun**, **Gradle**), browser (**Chrome**, **Edge**, **Brave**, **Opera / Opera GX**, **Vivaldi**, **Mozilla Firefox `cache2`**), serta cache aplikasi desktop populer (**Adobe**, **Discord**, **Spotify**, **VS Code**, **Steam**, **CapCut**) lengkap dengan deteksi proses aktif.
+  - Setiap kartu target kini dapat di-expand (ikon chevron vektor tajam atau klik pill `N lokasi`) untuk melihat rincian tiap folder temuan beserta ukuran, jumlah file, tombol **Buka**, serta **checkbox terpisah per sub-lokasi** dengan indikator `Sebagian (M/N)` dan pembungkusan teks responsif.
+
+### Diubah
+- **Optimasi Pemakaian RAM Analisis Disk (Tanpa Duplikasi Cache & Pembersihan Otomatis Cache Flat):**
+  - Menghilangkan duplikasi pohon file (`DiskNode`) antara hasil aktif dan `scan_cache` dengan memindahkan kepemilikan (*move*, tanpa `.clone()`) saat berpindah drive, melepas pohon lama sebelum memindai ulang drive yang sama, memangkas kapasitas berlebih `Vec` pada folder besar, serta membatasi cache hingga 3 drive (1 aktif + maks. 2 non-aktif).
+  - Mengoptimalkan sub-tab **Semua File — Flat**: menghapus penyimpanan `norm_path` per entri, membagikan `rel_dir` lewat `Arc<str>` antar-file dalam folder yang sama, menyaring file secara *single-pass* selama traversal, serta otomatis melepas buffer cache Flat (`clear` + lepas kapasitas) saat keluar dari sub-tab Flat, berpindah folder, atau berpindah ke tab lain.
+- **Penyaringan Target Kosong (`0 B`) & Urutan Terbesar di Menu Pembersih:** Target kosong (`0 B / 0 file`) disembunyikan secara default agar fokus pada item berisi dan diurutkan dari terbesar ke terkecil, lengkap dengan bar ringkasan & tombol **"Tampilkan target kosong (N)"**. Target Kustom selalu tampil, Grup Sistem tetap tampil di Mode Standar, dan hanya target/sub-lokasi Aman berisi (`> 0 B`) yang otomatis dicentang.
+
+---
+
 ## [1.2.0] - 2026-12-27
 
 ### Ditambahkan
@@ -64,7 +79,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/reksipangkey/RapiDisk/releases/tag/v1.0.0

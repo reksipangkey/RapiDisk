@@ -212,7 +212,7 @@ pub fn show_sidebar(
                                     }
 
                                     ui.label(
-                                        egui::RichText::new("v1.2")
+                                        egui::RichText::new("v1.3")
                                             .size(10.5)
                                             .color(TEXT_MUTED),
                                     );

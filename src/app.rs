@@ -1,6 +1,6 @@
 use crate::core::cleaner::{
     build_all_targets, empty_recycle_bin, execute_clean, query_recycle_bin, scan_targets,
-    CleanMode, CleanReport, CleanTarget, DeletePreference, TargetScanOutcome,
+    CleanMode, CleanReport, CleanTarget, CleanerCategory, DeletePreference, TargetScanOutcome,
 };
 use crate::core::config::{config_dir, load_config, save_config, RapiDiskConfig};
 use crate::core::drives::{list_drives, DriveHealth, DriveInfo};
@@ -122,6 +122,7 @@ enum AnalyzerScanMode {
 enum BgEvent {
     ScanFinished {
         drives: Vec<DriveInfo>,
+        discovered: Vec<CleanTarget>,
         outcomes: Vec<TargetScanOutcome>,
         recycle_bin: (u64, u64),
         notify_toast: bool,
@@ -272,10 +273,25 @@ impl RapiDiskApp {
             .iter()
             .map(|t| (t.id.clone(), t.selected))
             .collect();
+        let prev_loc_sel: HashMap<(String, String), bool> = self
+            .targets
+            .iter()
+            .flat_map(|t| {
+                t.locations
+                    .iter()
+                    .map(|l| ((t.id.clone(), normalize_windows_path(&l.path)), l.selected))
+            })
+            .collect();
         let mut rebuilt = build_all_targets(&self.config);
         for t in &mut rebuilt {
             if let Some(&was_selected) = prev_sel.get(&t.id) {
                 t.selected = was_selected;
+            }
+            for loc in &mut t.locations {
+                let key = (t.id.clone(), normalize_windows_path(&loc.path));
+                if let Some(&was_loc_sel) = prev_loc_sel.get(&key) {
+                    loc.selected = was_loc_sel;
+                }
             }
         }
         self.targets = rebuilt;
@@ -304,17 +320,19 @@ impl RapiDiskApp {
             return;
         }
         self.is_scanning = true;
-        let targets_snapshot = self.targets.clone();
+        let config_snapshot = self.config.clone();
         let whitelist_snapshot = self.config.whitelist_paths();
         let tx = self.bg_tx.clone();
         let repaint_ctx = ctx.clone();
 
         std::thread::spawn(move || {
             let drives = list_drives();
-            let outcomes = scan_targets(&targets_snapshot, &whitelist_snapshot);
+            let discovered = build_all_targets(&config_snapshot);
+            let outcomes = scan_targets(&discovered, &whitelist_snapshot);
             let recycle_bin = query_recycle_bin();
             let _ = tx.send(BgEvent::ScanFinished {
                 drives,
+                discovered,
                 outcomes,
                 recycle_bin,
                 notify_toast,
@@ -366,8 +384,21 @@ impl RapiDiskApp {
             return;
         }
 
-        // Simpan hasil scan aktif saat ini ke cache sebelum memulai scan root baru
-        self.analyzer.store_current_in_cache();
+        // Jika memindai root yang sama (Pindai Ulang Drive), lepas pohon lama segera agar
+        // tidak ada dua pohon raksasa bersamaan di RAM. Jika root berbeda, parkirkan ke cache (move, tanpa clone).
+        let new_root_norm = normalize_windows_path(&path);
+        let is_same_root = self
+            .analyzer
+            .result
+            .as_ref()
+            .map(|r| normalize_windows_path(&r.root.path) == new_root_norm)
+            .unwrap_or(false);
+        if is_same_root {
+            self.analyzer.result = None;
+        } else {
+            self.analyzer.park_current_in_cache();
+        }
+        self.analyzer.drop_cached_drive(&path);
 
         let progress = ScanProgress::new();
         self.analyzer.path_input = path.display().to_string();
@@ -376,7 +407,7 @@ impl RapiDiskApp {
         self.analyzer.active_progress = Some(progress.clone());
         self.analyzer.nav_indices.clear();
         self.analyzer.clear_selection();
-        self.analyzer.invalidate_flat_cache();
+        self.analyzer.release_flat_cache();
         self.preview.close();
 
         let tx = self.bg_tx.clone();
@@ -443,21 +474,15 @@ impl RapiDiskApp {
             }
         }
 
-        // Simpan drive aktif saat ini ke cache sebelum berpindah
-        self.analyzer.store_current_in_cache();
         self.analyzer.path_input = root_path.display().to_string();
-        self.analyzer.clear_selection();
 
-        if let Some(cached) = self.analyzer.scan_cache.get(&target_norm).cloned() {
-            let age_secs = cached.result.scanned_at.elapsed().as_secs();
+        if let Some(age_secs) = self.analyzer.restore_drive_from_cache(&root_path) {
             let age_str = if age_secs < 60 {
                 format!("{age_secs} dtk lalu")
             } else {
                 format!("{} mnt lalu", age_secs / 60)
             };
-            self.analyzer.result = Some(cached.result);
-            self.analyzer.nav_indices = cached.nav_indices;
-            self.analyzer.invalidate_flat_cache();
+            self.analyzer.clear_selection();
             self.analyzer.anim.restart();
             self.preview.close();
             self.toasts.info(
@@ -706,10 +731,7 @@ impl RapiDiskApp {
                 self.analyzer.selected_paths.remove(norm);
             }
             self.analyzer.last_selected_row = None;
-            self.analyzer.invalidate_flat_cache();
-
-            // Sinkronkan juga cache agar tidak menyimpan file yang sudah dihapus
-            self.analyzer.store_current_in_cache();
+            self.analyzer.release_flat_cache();
 
             if preview_was_deleted {
                 self.preview.close();
@@ -806,6 +828,7 @@ impl RapiDiskApp {
             match event {
                 BgEvent::ScanFinished {
                     drives,
+                    mut discovered,
                     outcomes,
                     recycle_bin,
                     notify_toast,
@@ -814,26 +837,85 @@ impl RapiDiskApp {
                     self.drives = drives;
                     self.maintenance.recycle_bin_size = recycle_bin.0;
                     self.maintenance.recycle_bin_items = recycle_bin.1;
-                    for outcome in outcomes {
-                        if let Some(target) = self.targets.iter_mut().find(|t| t.id == outcome.id) {
+
+                    let prev_target_state: HashMap<String, (bool, bool)> = self
+                        .targets
+                        .iter()
+                        .map(|t| (t.id.clone(), (t.scanned, t.selected)))
+                        .collect();
+                    let prev_loc_state: HashMap<(String, String), bool> = self
+                        .targets
+                        .iter()
+                        .filter(|t| t.scanned)
+                        .flat_map(|t| {
+                            t.locations.iter().map(|l| {
+                                ((t.id.clone(), normalize_windows_path(&l.path)), l.selected)
+                            })
+                        })
+                        .collect();
+                    let mut outcome_map: HashMap<String, TargetScanOutcome> = outcomes
+                        .into_iter()
+                        .map(|o| (o.id.clone(), o))
+                        .collect();
+
+                    for target in &mut discovered {
+                        if let Some(outcome) = outcome_map.remove(&target.id) {
                             target.size_bytes = outcome.size_bytes;
                             target.file_count = outcome.file_count;
                             target.skipped_reparse = outcome.skipped_reparse;
                             target.running_processes = outcome.running_processes;
+                            target.locations = outcome.locations;
                             target.scanned = true;
                         }
+
+                        let has_content = target.size_bytes > 0 || target.file_count > 0;
+                        let is_safe = matches!(target.category, CleanerCategory::Safe);
+                        let is_custom = matches!(target.category, CleanerCategory::Custom);
+                        let (was_scanned, prev_sel) = prev_target_state
+                            .get(&target.id)
+                            .copied()
+                            .unwrap_or((false, false));
+
+                        if !target.locations.is_empty() {
+                            for loc in &mut target.locations {
+                                let loc_has_content = loc.size_bytes > 0 || loc.file_count > 0;
+                                let key = (target.id.clone(), normalize_windows_path(&loc.path));
+                                if was_scanned {
+                                    if let Some(&prev_l) = prev_loc_state.get(&key) {
+                                        loc.selected = prev_l && (loc_has_content || is_custom);
+                                    } else {
+                                        loc.selected = is_safe && loc_has_content;
+                                    }
+                                } else {
+                                    loc.selected = is_safe && loc_has_content;
+                                }
+                            }
+                            target.sync_selected_from_locations();
+                        } else if was_scanned {
+                            target.selected = prev_sel && (has_content || is_custom);
+                        } else {
+                            target.selected = is_safe && has_content;
+                        }
                     }
+
+                    self.targets = discovered;
 
                     let total_bytes: u64 = self.targets.iter().map(|t| t.size_bytes).sum();
                     if self.active_tab == NavTab::Dashboard {
                         self.dashboard_anim.restart();
                     }
                     if notify_toast {
+                        let non_empty = self
+                            .targets
+                            .iter()
+                            .filter(|t| t.size_bytes > 0 || t.file_count > 0)
+                            .count();
                         self.toasts.success(
                             "Pemindaian Selesai",
                             Some(format!(
-                                "{} drive terdeteksi • Potensi hemat {}.",
+                                "{} drive • {} target berisi • Potensi hemat {}.",
                                 self.drives.len(),
+                                non_empty,
                                 format_bytes(total_bytes)
                             )),
                         );
@@ -924,9 +1006,8 @@ impl RapiDiskApp {
                                 let secs = res.elapsed_secs;
                                 self.analyzer.result = Some(res);
                                 self.analyzer.nav_indices.clear();
-                                self.analyzer.invalidate_flat_cache();
+                                self.analyzer.release_flat_cache();
                                 self.analyzer.anim.restart();
-                                self.analyzer.store_current_in_cache();
 
                                 if cancelled {
                                     self.toasts.warning(
@@ -976,15 +1057,13 @@ impl RapiDiskApp {
                                             self.analyzer.nav_indices = new_idx;
                                         }
                                     }
-                                    self.analyzer.invalidate_flat_cache();
+                                    self.analyzer.release_flat_cache();
                                     self.analyzer.anim.restart();
-                                    self.analyzer.store_current_in_cache();
                                 } else {
                                     self.analyzer.result = Some(res);
                                     self.analyzer.nav_indices.clear();
-                                    self.analyzer.invalidate_flat_cache();
+                                    self.analyzer.release_flat_cache();
                                     self.analyzer.anim.restart();
-                                    self.analyzer.store_current_in_cache();
                                 }
 
                                 if cancelled {
@@ -1345,6 +1424,9 @@ impl RapiDiskApp {
     fn switch_tab(&mut self, target: NavTab) {
         if self.active_tab == target {
             return;
+        }
+        if self.active_tab == NavTab::Analyzer && target != NavTab::Analyzer {
+            self.analyzer.release_flat_cache();
         }
         self.active_tab = target;
         if target == NavTab::Dashboard {
@@ -1712,6 +1794,9 @@ impl eframe::App for RapiDiskApp {
             &badges,
             self.brand_icon.as_ref(),
         );
+        if prev_tab == NavTab::Analyzer && self.active_tab != NavTab::Analyzer {
+            self.analyzer.release_flat_cache();
+        }
         if prev_tab != NavTab::Dashboard && self.active_tab == NavTab::Dashboard {
             self.dashboard_anim.restart();
         }

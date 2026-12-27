@@ -173,43 +173,69 @@ impl DiskNode {
 
     /// Mengumpulkan seluruh file (tanpa folder) secara rekursif dari node ini ke bawah,
     /// lengkap dengan path relatif subfolder (`rel_dir`) terhadap node aktif.
+    #[cfg(test)]
     pub fn collect_all_files_flat(&self) -> Vec<FlatFileEntry> {
-        let mut out = Vec::with_capacity(self.file_count.min(100_000) as usize);
-        self.collect_all_files_flat_inner("", &mut out);
-        out
+        self.collect_files_flat_filtered(|_, _| true).0
     }
 
-    fn collect_all_files_flat_inner(&self, rel_prefix: &str, out: &mut Vec<FlatFileEntry>) {
+    /// Mengumpulkan file secara rekursif dalam 1 lintasan (*single-pass*) dengan penyaringan
+    /// langsung sebelum alokasi `FlatFileEntry`, dan berbagi `Arc<str>` untuk `rel_dir`
+    /// antar-file dalam folder yang sama guna menghemat RAM secara signifikan.
+    /// Mengembalikan `(entri_cocok, total_semua_file_dalam_scope)`.
+    pub fn collect_files_flat_filtered<F>(&self, mut predicate: F) -> (Vec<FlatFileEntry>, usize)
+    where
+        F: FnMut(&DiskNode, &str) -> bool,
+    {
+        let mut out = Vec::new();
+        let mut total_files = 0usize;
+        let root_rel: Arc<str> = Arc::from("");
+        self.collect_files_flat_inner(&root_rel, &mut predicate, &mut out, &mut total_files);
+        (out, total_files)
+    }
+
+    fn collect_files_flat_inner<F>(
+        &self,
+        rel_prefix: &Arc<str>,
+        predicate: &mut F,
+        out: &mut Vec<FlatFileEntry>,
+        total_files: &mut usize,
+    ) where
+        F: FnMut(&DiskNode, &str) -> bool,
+    {
         if !self.is_dir {
-            out.push(FlatFileEntry {
-                name: self.name.clone(),
-                norm_path: normalize_windows_path(&self.path),
-                path: self.path.clone(),
-                rel_dir: rel_prefix.to_owned(),
-                size_on_disk: self.size_on_disk,
-                logical_size: self.logical_size,
-                is_sparse: self.is_sparse,
-            });
+            *total_files += 1;
+            if predicate(self, rel_prefix.as_ref()) {
+                out.push(FlatFileEntry {
+                    name: self.name.clone(),
+                    path: self.path.clone(),
+                    rel_dir: Arc::clone(rel_prefix),
+                    size_on_disk: self.size_on_disk,
+                    logical_size: self.logical_size,
+                    is_sparse: self.is_sparse,
+                });
+            }
             return;
         }
         for child in &self.children {
             if child.is_dir {
-                let next_rel = if rel_prefix.is_empty() {
-                    format!("{}\\", child.name)
+                let next_rel: Arc<str> = if rel_prefix.is_empty() {
+                    Arc::from(format!("{}\\", child.name))
                 } else {
-                    format!("{rel_prefix}{}\\", child.name)
+                    Arc::from(format!("{}{}\\", rel_prefix, child.name))
                 };
-                child.collect_all_files_flat_inner(&next_rel, out);
+                child.collect_files_flat_inner(&next_rel, predicate, out, total_files);
             } else {
-                out.push(FlatFileEntry {
-                    name: child.name.clone(),
-                    norm_path: normalize_windows_path(&child.path),
-                    path: child.path.clone(),
-                    rel_dir: rel_prefix.to_owned(),
-                    size_on_disk: child.size_on_disk,
-                    logical_size: child.logical_size,
-                    is_sparse: child.is_sparse,
-                });
+                *total_files += 1;
+                if predicate(child, rel_prefix.as_ref()) {
+                    out.push(FlatFileEntry {
+                        name: child.name.clone(),
+                        path: child.path.clone(),
+                        rel_dir: Arc::clone(rel_prefix),
+                        size_on_disk: child.size_on_disk,
+                        logical_size: child.logical_size,
+                        is_sparse: child.is_sparse,
+                    });
+                }
             }
         }
     }
@@ -248,9 +274,9 @@ pub struct LargeFileEntry {
 pub struct FlatFileEntry {
     pub name: String,
     pub path: PathBuf,
-    pub norm_path: String,
-    /// Path relatif subfolder terhadap folder aktif (kosong bila langsung di folder aktif).
-    pub rel_dir: String,
+    /// Path relatif subfolder terhadap folder aktif (kosong bila langsung di folder aktif),
+    /// dibagikan lewat `Arc<str>` untuk seluruh file di dalam subfolder yang sama.
+    pub rel_dir: Arc<str>,
     pub size_on_disk: u64,
     pub logical_size: u64,
     pub is_sparse: bool,
@@ -443,6 +469,9 @@ pub fn scan_directory_parallel(
             .collect::<Vec<_>>();
         l1_children.extend(bucket_arc.direct_files.iter().cloned());
         l1_children.sort_by(|a, b| b.size_on_disk.cmp(&a.size_on_disk));
+        if l1_children.capacity() > l1_children.len() + 8 {
+            l1_children.shrink_to_fit();
+        }
 
         let size_on_disk: u64 = l1_children.iter().map(|c| c.size_on_disk).sum();
         let logical_size: u64 = l1_children.iter().map(|c| c.logical_size).sum();
@@ -543,6 +572,9 @@ fn scan_subtree_recursive(dir_path: PathBuf, progress: &ScanProgress) -> DiskNod
     }
 
     children.sort_by(|a, b| b.size_on_disk.cmp(&a.size_on_disk));
+    if children.capacity() > children.len() + 8 {
+        children.shrink_to_fit();
+    }
 
     DiskNode {
         name,
@@ -1027,13 +1059,13 @@ mod tests {
         assert_eq!(flat.len(), 3);
 
         let top = flat.iter().find(|f| f.name == "top.txt").unwrap();
-        assert_eq!(top.rel_dir, "");
+        assert_eq!(top.rel_dir.as_ref(), "");
 
         let mid = flat.iter().find(|f| f.name == "mid.mp4").unwrap();
-        assert_eq!(mid.rel_dir, r"renders\");
+        assert_eq!(mid.rel_dir.as_ref(), r"renders\");
 
         let deep = flat.iter().find(|f| f.name == "clip.mov").unwrap();
-        assert_eq!(deep.rel_dir, r"renders\scene-02\");
+        assert_eq!(deep.rel_dir.as_ref(), r"renders\scene-02\");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_RANKED_ROWS: usize = 100;
 const FLAT_PAGE_SIZE: usize = 200;
-const MAX_CACHED_DRIVES: usize = 6;
+/// Batas total hasil scan drive yang dipertahankan di RAM (1 aktif + maks. 2 non-aktif di cache).
+const MAX_CACHED_DRIVES: usize = 3;
+const MAX_INACTIVE_CACHED_DRIVES: usize = MAX_CACHED_DRIVES.saturating_sub(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalyzerSubView {
@@ -105,6 +107,16 @@ impl Default for FlatViewState {
     }
 }
 
+impl FlatViewState {
+    /// Melepas seluruh buffer `cached_entries` dari RAM dan menandai cache perlu dibangun ulang.
+    pub fn release(&mut self) {
+        self.cached_entries = Vec::new();
+        self.total_files_in_scope = 0;
+        self.matched_bytes = 0;
+        self.dirty = true;
+    }
+}
+
 fn classify_flat_category(path: &Path) -> FlatCategoryFilter {
     match classify_extension(path) {
         PreviewCategory::Image => FlatCategoryFilter::Image,
@@ -125,28 +137,26 @@ fn classify_flat_category(path: &Path) -> FlatCategoryFilter {
 }
 
 pub fn rebuild_flat_cache(scope_node: &DiskNode, flat: &mut FlatViewState) {
-    let all_files = scope_node.collect_all_files_flat();
-    flat.total_files_in_scope = all_files.len();
+    // Lepas buffer lama sebelum membangun ulang agar puncak pemakaian RAM tetap rendah
+    flat.cached_entries = Vec::new();
 
     let query_lower = flat.search_query.trim().to_ascii_lowercase();
-    let mut filtered: Vec<FlatFileEntry> = all_files
-        .into_iter()
-        .filter(|entry| {
-            if flat.category != FlatCategoryFilter::All
-                && classify_flat_category(&entry.path) != flat.category
-            {
+    let target_cat = flat.category;
+    let (mut filtered, total_files) = scope_node.collect_files_flat_filtered(|node, rel_dir| {
+        if target_cat != FlatCategoryFilter::All && classify_flat_category(&node.path) != target_cat
+        {
+            return false;
+        }
+        if !query_lower.is_empty() {
+            let name_match = node.name.to_ascii_lowercase().contains(&query_lower);
+            let rel_match = rel_dir.to_ascii_lowercase().contains(&query_lower);
+            if !name_match && !rel_match {
                 return false;
             }
-            if !query_lower.is_empty() {
-                let name_match = entry.name.to_ascii_lowercase().contains(&query_lower);
-                let rel_match = entry.rel_dir.to_ascii_lowercase().contains(&query_lower);
-                if !name_match && !rel_match {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+        }
+        true
+    });
+    flat.total_files_in_scope = total_files;
 
     match flat.sort {
         FlatSortOrder::SizeDesc => {
@@ -173,6 +183,9 @@ pub fn rebuild_flat_cache(scope_node: &DiskNode, flat: &mut FlatViewState) {
         }
     }
 
+    if filtered.capacity() > filtered.len() + 16 {
+        filtered.shrink_to_fit();
+    }
     flat.matched_bytes = filtered.iter().map(|f| f.size_on_disk).sum();
     flat.cached_entries = filtered;
     flat.dirty = false;
@@ -235,7 +248,8 @@ pub struct AnalyzerState {
     pub result: Option<ScanResult>,
     /// Rantai indeks anak dari root menuju folder drill-down saat ini.
     pub nav_indices: Vec<usize>,
-    /// Cache hasil scan per root drive/folder selama sesi aktif (maks 6 entri).
+    /// Cache hasil scan drive/folder yang sedang tidak aktif (maks. `MAX_INACTIVE_CACHED_DRIVES` entri).
+    /// Drive yang sedang aktif hanya disimpan di `self.result` (tanpa duplikasi di memori).
     pub scan_cache: HashMap<String, CachedDriveScan>,
     pub sub_view: AnalyzerSubView,
     pub flat: FlatViewState,
@@ -283,9 +297,15 @@ impl AnalyzerState {
         self.scroll_to_focused = false;
     }
 
-    /// Menandai cache tampilan "Semua File (Flat)" agar dibangun ulang saat dibutuhkan.
+    /// Melepas seluruh buffer memori tampilan "Semua File (Flat)" dan menandainya dirty
+    /// agar dibangun ulang hanya saat sub-tab Flat benar-benar dibuka kembali.
+    pub fn release_flat_cache(&mut self) {
+        self.flat.release();
+    }
+
+    /// Menandai & mengosongkan cache tampilan "Semua File (Flat)" agar dibangun ulang saat dibutuhkan.
     pub fn invalidate_flat_cache(&mut self) {
-        self.flat.dirty = true;
+        self.release_flat_cache();
     }
 
     /// Membangun ulang cache "Semua File (Flat)" apabila sedang dirty dan hasil scan tersedia.
@@ -294,7 +314,7 @@ impl AnalyzerState {
             return;
         }
         let Some(res) = &self.result else {
-            self.flat.cached_entries.clear();
+            self.flat.cached_entries = Vec::new();
             self.flat.total_files_in_scope = 0;
             self.flat.matched_bytes = 0;
             self.flat.dirty = false;
@@ -353,7 +373,7 @@ impl AnalyzerState {
                     path: file.path.clone(),
                     size_on_disk: file.size_on_disk,
                     is_dir: false,
-                    norm_path: file.norm_path.clone(),
+                    norm_path: normalize_windows_path(&file.path),
                 })
             }
             AnalyzerSubView::LargeFiles => {
@@ -556,20 +576,29 @@ impl AnalyzerState {
 
     pub fn has_cached_drive(&self, root_path: &Path) -> bool {
         let key = normalize_windows_path(root_path);
-        self.scan_cache.contains_key(&key)
+        if self.scan_cache.contains_key(&key) {
+            return true;
+        }
+        self.result
+            .as_ref()
+            .map(|r| normalize_windows_path(&r.root.path) == key)
+            .unwrap_or(false)
     }
 
-    /// Menyimpan hasil scan aktif ke cache memori (maksimal `MAX_CACHED_DRIVES` entri).
-    pub fn store_current_in_cache(&mut self) {
-        let Some(res) = self.result.clone() else {
+    /// Memindahkan hasil scan aktif dari `self.result` ke `self.scan_cache` tanpa `.clone()`,
+    /// sehingga tidak ada salinan ganda di RAM. Menghormati batas `MAX_INACTIVE_CACHED_DRIVES`.
+    pub fn park_current_in_cache(&mut self) {
+        let Some(res) = self.result.take() else {
             return;
         };
+        let nav_indices = std::mem::take(&mut self.nav_indices);
         let key = normalize_windows_path(&res.root.path);
-        if key.is_empty() {
+        if key.is_empty() || MAX_INACTIVE_CACHED_DRIVES == 0 {
             return;
         }
-        if !self.scan_cache.contains_key(&key) && self.scan_cache.len() >= MAX_CACHED_DRIVES {
-            // Hapus entri cache paling lama
+        while !self.scan_cache.contains_key(&key)
+            && self.scan_cache.len() >= MAX_INACTIVE_CACHED_DRIVES
+        {
             if let Some(oldest_key) = self
                 .scan_cache
                 .iter()
@@ -577,15 +606,37 @@ impl AnalyzerState {
                 .map(|(k, _)| k.clone())
             {
                 self.scan_cache.remove(&oldest_key);
+            } else {
+                break;
             }
         }
         self.scan_cache.insert(
             key,
             CachedDriveScan {
                 result: res,
-                nav_indices: self.nav_indices.clone(),
+                nav_indices,
             },
         );
+    }
+
+    /// Mengeluarkan hasil scan dari `self.scan_cache` ke `self.result` (tanpa `.clone()`)
+    /// sembari memarkirkan drive aktif sebelumnya ke `self.scan_cache`.
+    /// Mengembalikan usia hasil scan dalam detik bila ditemukan di cache.
+    pub fn restore_drive_from_cache(&mut self, root_path: &Path) -> Option<u64> {
+        let key = normalize_windows_path(root_path);
+        let cached = self.scan_cache.remove(&key)?;
+        self.park_current_in_cache();
+        let age_secs = cached.result.scanned_at.elapsed().as_secs();
+        self.result = Some(cached.result);
+        self.nav_indices = cached.nav_indices;
+        self.release_flat_cache();
+        Some(age_secs)
+    }
+
+    /// Menghapus entri cache lama untuk root tertentu (mis. tepat sebelum memindai ulang drive itu).
+    pub fn drop_cached_drive(&mut self, root_path: &Path) {
+        let key = normalize_windows_path(root_path);
+        self.scan_cache.remove(&key);
     }
 }
 
@@ -1102,11 +1153,15 @@ pub fn show_analyzer_view(
                 ACCENT_CYAN,
             ) {
                 if state.sub_view != AnalyzerSubView::RankedChildren {
+                    let was_flat = state.sub_view == AnalyzerSubView::AllFilesFlat;
                     state.sub_view = AnalyzerSubView::RankedChildren;
                     state.selected_paths.clear();
                     state.last_selected_row = None;
                     state.focused_row = None;
                     state.scroll_to_focused = false;
+                    if was_flat {
+                        state.flat.release();
+                    }
                     state.anim.restart();
                 }
             }
@@ -1133,11 +1188,15 @@ pub fn show_analyzer_view(
                 STATUS_AMBER,
             ) {
                 if state.sub_view != AnalyzerSubView::LargeFiles {
+                    let was_flat = state.sub_view == AnalyzerSubView::AllFilesFlat;
                     state.sub_view = AnalyzerSubView::LargeFiles;
                     state.selected_paths.clear();
                     state.last_selected_row = None;
                     state.focused_row = None;
                     state.scroll_to_focused = false;
+                    if was_flat {
+                        state.flat.release();
+                    }
                     state.anim.restart();
                 }
             }
@@ -1991,13 +2050,14 @@ fn show_all_files_flat_panel(
         ui.ctx().request_repaint();
     }
 
-    // Evaluasi keamanan & seleksi pada baris yang sedang ditampilkan
-    let mut row_meta: Vec<(bool, Option<String>)> = Vec::with_capacity(visible_len);
+    // Evaluasi keamanan & seleksi pada baris yang sedang ditampilkan (hitung norm_path hanya untuk baris tampil)
+    let mut row_meta: Vec<(bool, Option<String>, String)> = Vec::with_capacity(visible_len);
     let mut selectable_rows: Vec<(usize, String)> = Vec::new();
     let mut selected_items: Vec<PendingAnalyzerDelete> = Vec::new();
     let mut selected_bytes: u64 = 0;
 
     for (row_idx, file) in visible_files.iter().enumerate() {
+        let norm_path = normalize_windows_path(&file.path);
         let safety = check_delete_safety(&file.path, whitelist);
         let can_delete = safety.is_allowed();
         let deny_reason = match safety {
@@ -2008,8 +2068,8 @@ fn show_all_files_flat_panel(
             }
         };
         if can_delete {
-            selectable_rows.push((row_idx, file.norm_path.clone()));
-            if selected_paths.contains(&file.norm_path) {
+            selectable_rows.push((row_idx, norm_path.clone()));
+            if selected_paths.contains(&norm_path) {
                 selected_bytes = selected_bytes.saturating_add(file.size_on_disk);
                 selected_items.push(PendingAnalyzerDelete {
                     name: file.name.clone(),
@@ -2019,7 +2079,7 @@ fn show_all_files_flat_panel(
                 });
             }
         }
-        row_meta.push((can_delete, deny_reason));
+        row_meta.push((can_delete, deny_reason, norm_path));
     }
 
     let all_selected = !selectable_rows.is_empty()
@@ -2070,13 +2130,13 @@ fn show_all_files_flat_panel(
 
     for (row_idx, file) in visible_files.iter().enumerate() {
         let ratio = (file.size_on_disk as f64 / max_size as f64).clamp(0.0, 1.0) as f32;
-        let (can_delete, deny_reason) = &row_meta[row_idx];
+        let (can_delete, deny_reason, norm_path) = &row_meta[row_idx];
         let can_delete = *can_delete;
 
         let is_previewed = selected_preview_norm
-            .map(|sel| file.norm_path == sel)
+            .map(|sel| norm_path == sel)
             .unwrap_or(false);
-        let is_checked = can_delete && selected_paths.contains(&file.norm_path);
+        let is_checked = can_delete && selected_paths.contains(norm_path);
         let is_focused = *focused_row == Some(row_idx);
         let media_cat = classify_extension(&file.path);
 
@@ -2119,7 +2179,7 @@ fn show_all_files_flat_panel(
                             last_selected_row,
                             &selectable_rows,
                             row_idx,
-                            &file.norm_path,
+                            norm_path,
                             checked_val,
                             shift_held,
                         );
@@ -2179,10 +2239,10 @@ fn show_all_files_flat_panel(
                         });
 
                         // Path relatif subfolder (hover menampilkan path lengkap)
-                        let rel_label = if file.rel_dir.is_empty() {
-                            "(folder ini)".to_owned()
+                        let rel_label: &str = if file.rel_dir.is_empty() {
+                            "(folder ini)"
                         } else {
-                            file.rel_dir.clone()
+                            file.rel_dir.as_ref()
                         };
                         ui.add(
                             egui::Label::new(
@@ -3064,5 +3124,109 @@ mod tests {
         flat.search_query = "RENDERS".to_owned();
         rebuild_flat_cache(&root, &mut flat);
         assert_eq!(flat.cached_entries.len(), 2);
+        // Kedua file dalam subfolder "renders" berbagi satu alokasi Arc<str> yang sama
+        assert!(std::sync::Arc::ptr_eq(
+            &flat.cached_entries[0].rel_dir,
+            &flat.cached_entries[1].rel_dir
+        ));
+    }
+
+    #[test]
+    fn test_drive_cache_no_duplication_and_lru_eviction() {
+        use std::time::{Duration, Instant};
+
+        let make_scan = |drive: &str, secs_ago: u64| ScanResult {
+            root: DiskNode {
+                name: drive.to_owned(),
+                path: PathBuf::from(drive),
+                is_dir: true,
+                size_on_disk: 1000,
+                logical_size: 1000,
+                is_sparse: false,
+                file_count: 1,
+                dir_count: 0,
+                children: Vec::new(),
+            },
+            large_files: Vec::new(),
+            elapsed_secs: 0.1,
+            was_cancelled: false,
+            skipped_reparse: 0,
+            scanned_at: Instant::now() - Duration::from_secs(secs_ago),
+        };
+
+        let mut st = AnalyzerState::default();
+        // 1. Scan C:\ -> hanya ada di result, tidak digandakan ke scan_cache
+        st.result = Some(make_scan(r"C:\", 30));
+        st.nav_indices = vec![2];
+        assert!(st.scan_cache.is_empty());
+        assert!(st.has_cached_drive(Path::new(r"C:\")));
+
+        // 2. Scan D:\ -> C:\ diparkir (move) ke scan_cache, D:\ aktif di result
+        st.park_current_in_cache();
+        st.result = Some(make_scan(r"D:\", 20));
+        assert_eq!(st.scan_cache.len(), 1);
+        assert!(st.has_cached_drive(Path::new(r"C:\")));
+        assert!(st.has_cached_drive(Path::new(r"D:\")));
+
+        // 3. Scan E:\ -> D:\ diparkir ke scan_cache (2 inactive + 1 active = 3 total)
+        st.park_current_in_cache();
+        st.result = Some(make_scan(r"E:\", 10));
+        assert_eq!(st.scan_cache.len(), 2);
+
+        // 4. Pindah kembali ke C:\ dari cache -> E:\ diparkir, C:\ aktif & nav_indices pulih
+        assert!(st.restore_drive_from_cache(Path::new(r"C:\")).is_some());
+        assert_eq!(st.result.as_ref().unwrap().root.name, r"C:\");
+        assert_eq!(st.nav_indices, vec![2]);
+        assert_eq!(st.scan_cache.len(), 2);
+        assert!(!st.scan_cache.contains_key(&normalize_windows_path(Path::new(r"C:\"))));
+
+        // 5. Scan F:\ -> saat C:\ diparkir, entri paling lama (D:\) di-evict sehingga maks 2 inactive
+        st.park_current_in_cache();
+        st.result = Some(make_scan(r"F:\", 0));
+        assert_eq!(st.scan_cache.len(), MAX_INACTIVE_CACHED_DRIVES);
+        assert!(!st.has_cached_drive(Path::new(r"D:\")));
+        assert!(st.has_cached_drive(Path::new(r"F:\")));
+    }
+
+    #[test]
+    fn test_release_flat_cache_frees_backing_memory() {
+        let mut st = AnalyzerState::default();
+        st.result = Some(ScanResult {
+            root: DiskNode {
+                name: "Proj".to_owned(),
+                path: PathBuf::from(r"D:\Proj"),
+                is_dir: true,
+                size_on_disk: 500,
+                logical_size: 500,
+                is_sparse: false,
+                file_count: 1,
+                dir_count: 0,
+                children: vec![DiskNode {
+                    name: "a.bin".to_owned(),
+                    path: PathBuf::from(r"D:\Proj\a.bin"),
+                    is_dir: false,
+                    size_on_disk: 500,
+                    logical_size: 500,
+                    is_sparse: false,
+                    file_count: 1,
+                    dir_count: 0,
+                    children: Vec::new(),
+                }],
+            },
+            large_files: Vec::new(),
+            elapsed_secs: 0.01,
+            was_cancelled: false,
+            skipped_reparse: 0,
+            scanned_at: std::time::Instant::now(),
+        });
+
+        st.ensure_flat_cache();
+        assert_eq!(st.flat.cached_entries.len(), 1);
+        assert!(!st.flat.dirty);
+
+        st.release_flat_cache();
+        assert!(st.flat.cached_entries.is_empty());
+        assert_eq!(st.flat.cached_entries.capacity(), 0);
+        assert!(st.flat.dirty);
     }
 }

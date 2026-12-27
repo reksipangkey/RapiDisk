@@ -12,6 +12,7 @@ use crate::ui::theme::{
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, Margin, Sense, Stroke, StrokeKind,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub enum CleanerAction {
@@ -36,9 +37,11 @@ pub struct CleanerUiInputs {
     pub custom_name: String,
     pub custom_path: String,
     pub whitelist_path: String,
+    pub show_empty_targets: bool,
+    pub expanded_targets: HashSet<String>,
 }
 
-/// Konten utama scrollable Tab 2 — Pembersih Terkurasi (4 Grup Lengkap).
+/// Konten utama scrollable Tab 2 — Pembersih Terkurasi (4 Grup Dinamis).
 pub fn show_cleaner_content(
     ui: &mut egui::Ui,
     targets: &mut [CleanTarget],
@@ -49,38 +52,133 @@ pub fn show_cleaner_content(
 ) -> CleanerAction {
     let mut action = CleanerAction::None;
 
+    // 0. Bar Ringkasan Hasil Temuan Scan Dinamis + Toggle Target Kosong (0 B)
+    let hidden_empty_count = targets
+        .iter()
+        .filter(|t| {
+            t.is_empty_after_scan()
+                && match t.category {
+                    CleanerCategory::Safe | CleanerCategory::BrowserCreative => true,
+                    CleanerCategory::System => is_admin,
+                    CleanerCategory::Custom => false,
+                }
+        })
+        .count();
+    let active_found_count = targets
+        .iter()
+        .filter(|t| t.scanned && (t.size_bytes > 0 || t.file_count > 0))
+        .count();
+    let total_found_bytes: u64 = targets.iter().map(|t| t.size_bytes).sum();
+
+    inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (ic, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+            paint_icon(ui.painter(), ic, IconKind::Sparkles, ACCENT_CYAN);
+
+            if targets.iter().any(|t| t.scanned) {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Hasil Scan Dinamis: {} target berisi  •  {}",
+                        active_found_count,
+                        format_bytes(total_found_bytes)
+                    ))
+                    .font(bold_font(12.0))
+                    .color(TEXT_PRIMARY),
+                );
+                if hidden_empty_count > 0 && !inputs.show_empty_targets {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "({hidden_empty_count} target kosong disembunyikan)"
+                        ))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("Memindai lokasi cache dinamis pada PC ini...")
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let toggle_text = if inputs.show_empty_targets {
+                    format!("Sembunyikan target kosong ({hidden_empty_count})")
+                } else {
+                    format!("Tampilkan target kosong ({hidden_empty_count})")
+                };
+                let active = inputs.show_empty_targets;
+                let btn = egui::Button::new(
+                    egui::RichText::new(toggle_text)
+                        .font(bold_font(11.0))
+                        .color(if active { ACCENT_CYAN } else { TEXT_SECONDARY }),
+                )
+                .fill(if active {
+                    with_alpha(ACCENT_CYAN, 22)
+                } else {
+                    BG_CARD
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active {
+                        with_alpha(ACCENT_CYAN, 110)
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(0.0, 26.0));
+                let resp = ui.add_enabled(hidden_empty_count > 0 || active, btn);
+                if (hidden_empty_count > 0 || active) && resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    inputs.show_empty_targets = !inputs.show_empty_targets;
+                }
+            });
+        });
+    });
+
+    ui.add_space(12.0);
+
     // 1. Grup 1 — Aman (Safe Quick Clean)
     if let Some(a) = show_category_group(
         ui,
         targets,
         CleanerCategory::Safe,
         "Aman — Safe Quick Clean",
-        "File sementara, dump crash, cache shader, dan cache paket yang aman dibersihkan tanpa menyentuh data pribadi.",
+        "File sementara, dump crash, app updaters (*-updater), cache GPU (NVIDIA/AMD/Intel/DirectX), & dev caches yang terdeteksi di PC ini.",
         "Dicentang Default",
         IconKind::ShieldCheck,
         STATUS_EMERALD,
         is_admin,
         is_busy,
         false,
+        inputs.show_empty_targets,
+        &mut inputs.expanded_targets,
     ) {
         action = a;
     }
 
     ui.add_space(14.0);
 
-    // 2. Grup 2 — Browser & Kreatif (Perlu Konfirmasi)
+    // 2. Grup 2 — Browser, Aplikasi Populer & Kreatif (Perlu Konfirmasi)
     if let Some(a) = show_category_group(
         ui,
         targets,
         CleanerCategory::BrowserCreative,
-        "Browser & Kreatif — Perlu Konfirmasi",
-        "Cache media Adobe, cache browser multi-profil (khusus folder cache; cookies/password/bookmark aman), & Recycle Bin.",
+        "Browser, Aplikasi & Kreatif — Perlu Konfirmasi",
+        "Cache browser multi-profil (Chrome/Edge/Brave/Firefox/Opera/Vivaldi), cache aplikasi (Adobe, Discord, Spotify, VS Code, Steam, CapCut), & Recycle Bin.",
         "Perlu Konfirmasi",
         IconKind::Sparkles,
         STATUS_AMBER,
         is_admin,
         is_busy,
         false,
+        inputs.show_empty_targets,
+        &mut inputs.expanded_targets,
     ) {
         action = a;
     }
@@ -104,6 +202,8 @@ pub fn show_cleaner_content(
         is_admin,
         is_busy,
         !is_admin,
+        inputs.show_empty_targets,
+        &mut inputs.expanded_targets,
     ) {
         action = a;
     }
@@ -132,8 +232,35 @@ fn show_category_group(
     is_admin: bool,
     is_busy: bool,
     show_admin_banner: bool,
+    show_empty_targets: bool,
+    expanded_targets: &mut HashSet<String>,
 ) -> Option<CleanerAction> {
     let mut action = None;
+
+    // Grup Sistem selalu tampil saat Mode Standar agar potensi Admin tetap terlihat;
+    // selain itu, sembunyikan target 0 B kecuali toggle "Tampilkan target kosong" aktif.
+    let hide_empty = !show_empty_targets && (category != CleanerCategory::System || is_admin);
+
+    let mut visible_indices: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.category == category && (!hide_empty || !t.is_empty_after_scan()))
+        .map(|(i, _)| i)
+        .collect();
+
+    // Urutkan target di dalam grup dari ukuran terbesar ke terkecil
+    visible_indices.sort_by(|&a, &b| {
+        targets[b]
+            .size_bytes
+            .cmp(&targets[a].size_bytes)
+            .then_with(|| targets[b].file_count.cmp(&targets[a].file_count))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let hidden_in_group = targets
+        .iter()
+        .filter(|t| t.category == category && hide_empty && t.is_empty_after_scan())
+        .count();
 
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -179,12 +306,13 @@ fn show_category_group(
                         action = Some(CleanerAction::RequestAdminMode);
                     }
                 } else {
-                    let group_count = targets.iter().filter(|t| t.category == category).count();
-                    let all_selected = group_count > 0
-                        && targets
-                            .iter()
-                            .filter(|t| t.category == category)
-                            .all(|t| t.selected);
+                    let actionable_indices: Vec<usize> = visible_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| !targets[i].is_empty_after_scan())
+                        .collect();
+                    let all_selected = !actionable_indices.is_empty()
+                        && actionable_indices.iter().all(|&i| targets[i].selected);
                     let toggle_label = if all_selected {
                         "Batal Pilih Semua"
                     } else {
@@ -192,7 +320,7 @@ fn show_category_group(
                     };
                     if ui
                         .add_enabled(
-                            !is_busy && group_count > 0,
+                            !is_busy && !actionable_indices.is_empty(),
                             egui::Button::new(
                                 egui::RichText::new(toggle_label)
                                     .size(11.5)
@@ -205,8 +333,8 @@ fn show_category_group(
                         .clicked()
                     {
                         let next = !all_selected;
-                        for t in targets.iter_mut().filter(|t| t.category == category) {
-                            t.selected = next;
+                        for idx in actionable_indices {
+                            targets[idx].set_all_selected(next);
                         }
                     }
                 }
@@ -238,11 +366,37 @@ fn show_category_group(
 
         ui.add_space(12.0);
 
-        for target in targets.iter_mut().filter(|t| t.category == category) {
-            if let Some(a) = target_row(ui, target, is_admin, is_busy, false) {
-                action = Some(a);
+        if visible_indices.is_empty() {
+            inset_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (ic, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                    paint_icon(ui.painter(), ic, IconKind::CheckCircle, STATUS_EMERALD);
+                    let note = if hidden_in_group > 0 {
+                        format!(
+                            "Semua bersih (0 B) — {hidden_in_group} target yang dipantau tidak memiliki file sampah."
+                        )
+                    } else {
+                        "Semua bersih (0 B) — tidak ada sampah ditemukan di kategori ini.".to_owned()
+                    };
+                    ui.label(egui::RichText::new(note).size(12.0).color(TEXT_SECONDARY));
+                });
+            });
+        } else {
+            for idx in visible_indices {
+                if let Some(a) = target_row(
+                    ui,
+                    &mut targets[idx],
+                    is_admin,
+                    is_busy,
+                    false,
+                    show_empty_targets,
+                    expanded_targets,
+                ) {
+                    action = Some(a);
+                }
+                ui.add_space(8.0);
             }
-            ui.add_space(8.0);
         }
     });
 
@@ -385,7 +539,15 @@ fn show_custom_and_whitelist_group(
             .filter(|t| t.category == CleanerCategory::Custom)
         {
             has_custom = true;
-            if let Some(a) = target_row(ui, target, true, is_busy, true) {
+            if let Some(a) = target_row(
+                ui,
+                target,
+                true,
+                is_busy,
+                true,
+                inputs.show_empty_targets,
+                &mut inputs.expanded_targets,
+            ) {
                 action = Some(a);
             }
             ui.add_space(6.0);
@@ -539,8 +701,8 @@ pub fn show_cleaner_sticky_bar(
         .filter(|t| t.selected && !t.is_locked_for_user(is_admin))
         .collect();
     let selected_count = selected_targets.len();
-    let selected_bytes: u64 = selected_targets.iter().map(|t| t.size_bytes).sum();
-    let selected_files: u64 = selected_targets.iter().map(|t| t.file_count).sum();
+    let selected_bytes: u64 = selected_targets.iter().map(|t| t.selected_bytes()).sum();
+    let selected_files: u64 = selected_targets.iter().map(|t| t.selected_files()).sum();
 
     let busy = is_scanning || is_cleaning;
     let can_execute = !busy && selected_count > 0;
@@ -768,8 +930,8 @@ pub fn show_permanent_confirm_modal(
         .iter()
         .filter(|t| t.selected && !t.is_locked_for_user(is_admin))
         .collect();
-    let total_bytes: u64 = selected.iter().map(|t| t.size_bytes).sum();
-    let total_files: u64 = selected.iter().map(|t| t.file_count).sum();
+    let total_bytes: u64 = selected.iter().map(|t| t.selected_bytes()).sum();
+    let total_files: u64 = selected.iter().map(|t| t.selected_files()).sum();
 
     let mut confirmed_execute = false;
     let mut should_close = false;
@@ -1115,25 +1277,39 @@ pub fn show_clean_report_modal(ctx: &egui::Context, report_slot: &mut Option<Cle
     open_rb_clicked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn target_row(
     ui: &mut egui::Ui,
     target: &mut CleanTarget,
     is_admin: bool,
     is_busy: bool,
     removable_custom: bool,
+    show_empty_targets: bool,
+    expanded_targets: &mut HashSet<String>,
 ) -> Option<CleanerAction> {
     let mut act = None;
     let locked_admin = target.is_locked_for_user(is_admin);
     let existing_path = target.primary_existing_path().cloned();
+    let is_empty = target.is_empty_after_scan();
+    let can_expand = !matches!(target.kind, TargetKind::RecycleBin) && !target.locations.is_empty();
+    let is_expanded = can_expand && expanded_targets.contains(&target.id);
+    let partial_counts = target.partial_selection_counts();
+    let non_empty_locs = target
+        .locations
+        .iter()
+        .filter(|l| !target.scanned || l.size_bytes > 0 || l.file_count > 0)
+        .count();
 
     let row_frame = egui::Frame::new()
         .fill(BG_INSET)
         .stroke(Stroke::new(
             1.0_f32,
-            if locked_admin {
+            if locked_admin || is_empty {
                 BORDER_SUBTLE
+            } else if partial_counts.is_some() {
+                with_alpha(STATUS_AMBER, 105)
             } else if target.selected {
-                with_alpha(ACCENT_CYAN, 70)
+                with_alpha(ACCENT_CYAN, 75)
             } else {
                 BORDER_SUBTLE
             },
@@ -1149,29 +1325,146 @@ fn target_row(
                 let (lock_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 paint_icon(ui.painter(), lock_rect, IconKind::Lock, STATUS_ROSE);
             } else {
-                ui.add_enabled(!is_busy, egui::Checkbox::without_text(&mut target.selected));
+                let mut checked = target.selected;
+                let cb = ui.add_enabled(
+                    !is_busy && (!is_empty || removable_custom),
+                    egui::Checkbox::without_text(&mut checked),
+                );
+                if cb.changed() {
+                    target.set_all_selected(checked);
+                }
             }
 
-            // Nama, badge proses aktif, deskripsi, dan path
+            // Tombol chevron vektor Expand/Collapse rincian folder temuan (bebas missing glyph)
+            if can_expand {
+                let (chev_rect, chev_resp) =
+                    ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                let chev_fill = if is_expanded {
+                    with_alpha(ACCENT_CYAN, 22)
+                } else if chev_resp.hovered() {
+                    BG_CARD_HOVER
+                } else {
+                    BG_CARD
+                };
+                let chev_stroke = if is_expanded {
+                    with_alpha(ACCENT_CYAN, 110)
+                } else {
+                    BORDER_SUBTLE
+                };
+                ui.painter()
+                    .rect_filled(chev_rect, CornerRadius::same(6), chev_fill);
+                ui.painter().rect_stroke(
+                    chev_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, chev_stroke),
+                    StrokeKind::Inside,
+                );
+                let c = chev_rect.center();
+                let chev_color = if is_expanded {
+                    ACCENT_CYAN
+                } else {
+                    TEXT_SECONDARY
+                };
+                let chev_pts = if is_expanded {
+                    vec![
+                        pos2(c.x - 4.0, c.y - 2.0),
+                        pos2(c.x, c.y + 2.5),
+                        pos2(c.x + 4.0, c.y - 2.0),
+                    ]
+                } else {
+                    vec![
+                        pos2(c.x - 2.0, c.y - 4.0),
+                        pos2(c.x + 2.5, c.y),
+                        pos2(c.x - 2.0, c.y + 4.0),
+                    ]
+                };
+                ui.painter()
+                    .add(egui::Shape::line(chev_pts, Stroke::new(1.7_f32, chev_color)));
+
+                let chev_resp =
+                    chev_resp.on_hover_text("Lihat & pilih rincian folder yang ditemukan");
+                if chev_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if chev_resp.clicked() {
+                    if is_expanded {
+                        expanded_targets.remove(&target.id);
+                    } else {
+                        expanded_targets.insert(target.id.clone());
+                    }
+                }
+            }
+
+            // Batasi lebar kolom kiri agar deskripsi/path panjang membungkus rapi & tidak menabrak angka ukuran di kanan
+            let right_reserve = if matches!(target.kind, TargetKind::RecycleBin) {
+                260.0
+            } else if removable_custom {
+                300.0
+            } else {
+                235.0
+            };
+            let left_max_w = (ui.available_width() - right_reserve).max(160.0);
+
+            // Nama, badge proses aktif / jumlah lokasi / sebagian, deskripsi, dan path
             ui.vertical(|ui| {
+                ui.set_max_width(left_max_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(&target.name)
                             .font(bold_font(13.5))
-                            .color(if locked_admin {
+                            .color(if locked_admin || is_empty {
                                 TEXT_SECONDARY
                             } else {
                                 TEXT_PRIMARY
                             }),
                     );
+                    if can_expand {
+                        let loc_count = if non_empty_locs > 0 && !show_empty_targets {
+                            non_empty_locs
+                        } else {
+                            target.locations.len()
+                        };
+                        let loc_btn = egui::Button::new(
+                            egui::RichText::new(format!("{loc_count} lokasi"))
+                                .font(bold_font(9.5))
+                                .color(if is_expanded { ACCENT_CYAN } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if is_expanded {
+                            with_alpha(ACCENT_CYAN, 22)
+                        } else {
+                            BG_CARD
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_expanded {
+                                with_alpha(ACCENT_CYAN, 90)
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(vec2(0.0, 18.0));
+                        let r = ui
+                            .add(loc_btn)
+                            .on_hover_text("Klik untuk membuka/menutup daftar folder temuan");
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
+                            if is_expanded {
+                                expanded_targets.remove(&target.id);
+                            } else {
+                                expanded_targets.insert(target.id.clone());
+                            }
+                        }
+                    }
+                    if let Some((sel, tot)) = partial_counts {
+                        pill(ui, &format!("Sebagian ({sel}/{tot})"), STATUS_AMBER);
+                    }
                     if !target.running_processes.is_empty() {
                         let proc_list = target.running_processes.join(", ");
-                        pill(
-                            ui,
-                            &format!("Aktif: {proc_list}"),
-                            STATUS_AMBER,
-                        );
+                        pill(ui, &format!("Aktif: {proc_list}"), STATUS_AMBER);
                     }
                 });
                 ui.label(
@@ -1287,34 +1580,170 @@ fn target_row(
                     }
                 }
 
-                // Ukuran & jumlah file
+                // Ukuran & jumlah file (jika sebagian dipilih, tampilkan info pilihan juga)
                 ui.vertical(|ui| {
                     ui.with_layout(egui::Layout::top_down(Align::RIGHT), |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        let display_bytes = if partial_counts.is_some() {
+                            target.selected_bytes()
+                        } else {
+                            target.size_bytes
+                        };
+                        let display_files = if partial_counts.is_some() {
+                            target.selected_files()
+                        } else {
+                            target.file_count
+                        };
                         let size_text = if !target.scanned {
                             "...".to_owned()
                         } else {
-                            format_bytes(target.size_bytes)
+                            format_bytes(display_bytes)
                         };
-                        let size_color = if target.size_bytes > 0 {
+                        let size_color = if partial_counts.is_some() {
+                            STATUS_AMBER
+                        } else if display_bytes > 0 {
                             TEXT_PRIMARY
                         } else {
                             TEXT_MUTED
                         };
-                        ui.label(
-                            egui::RichText::new(size_text)
-                                .font(mono_font(13.5))
-                                .color(size_color),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(size_text)
+                                    .font(mono_font(13.5))
+                                    .color(size_color),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         );
-                        ui.label(
-                            egui::RichText::new(format!("{} file", format_count(target.file_count)))
-                                .font(mono_font(10.5))
-                                .color(TEXT_MUTED),
+                        let sub_text = if partial_counts.is_some() {
+                            format!(
+                                "{} file • dari {}",
+                                format_count(display_files),
+                                format_bytes(target.size_bytes)
+                            )
+                        } else {
+                            format!("{} file", format_count(display_files))
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sub_text)
+                                    .font(mono_font(10.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     });
                 });
             });
         });
+
+        // Sub-daftar folder temuan (saat kartu di-expand)
+        if is_expanded {
+            ui.add_space(10.0);
+            let show_all_locs = show_empty_targets || non_empty_locs == 0;
+            let mut any_loc_changed = false;
+
+            egui::Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut shown_count = 0usize;
+                    for loc in &mut target.locations {
+                        let loc_empty = target.scanned && loc.size_bytes == 0 && loc.file_count == 0;
+                        if !show_all_locs && loc_empty {
+                            continue;
+                        }
+                        if shown_count > 0 {
+                            ui.add_space(5.0);
+                            ui.separator();
+                            ui.add_space(5.0);
+                        }
+                        shown_count += 1;
+
+                        ui.horizontal(|ui| {
+                            if locked_admin {
+                                let (ic, _) =
+                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                paint_icon(ui.painter(), ic, IconKind::Lock, TEXT_MUTED);
+                            } else {
+                                let cb = ui.add_enabled(
+                                    !is_busy && (!loc_empty || removable_custom),
+                                    egui::Checkbox::without_text(&mut loc.selected),
+                                );
+                                if cb.changed() {
+                                    any_loc_changed = true;
+                                }
+                            }
+
+                            let sub_left_w = (ui.available_width() - 220.0).max(140.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(sub_left_w);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new(&loc.label)
+                                        .font(bold_font(11.5))
+                                        .color(if loc_empty || locked_admin {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(loc.path.display().to_string())
+                                        .font(mono_font(10.0))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+
+                                let open_btn = egui::Button::new(
+                                    egui::RichText::new("Buka")
+                                        .size(10.5)
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_INSET)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(vec2(48.0, 22.0));
+                                let r = ui
+                                    .add(open_btn)
+                                    .on_hover_text(format!("Buka {}", loc.path.display()));
+                                if r.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if r.clicked() {
+                                    act = Some(CleanerAction::OpenFolder(loc.path.clone()));
+                                }
+
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}  •  {} file",
+                                            format_bytes(loc.size_bytes),
+                                            format_count(loc.file_count)
+                                        ))
+                                        .font(mono_font(11.0))
+                                        .color(if loc.size_bytes > 0 {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                        });
+                    }
+                });
+
+            if any_loc_changed {
+                target.sync_selected_from_locations();
+            }
+        }
     });
 
     act

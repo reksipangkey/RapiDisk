@@ -49,6 +49,15 @@ pub enum TargetKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct DiscoveredLocation {
+    pub label: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct CleanTarget {
     pub id: String,
     pub name: String,
@@ -56,6 +65,8 @@ pub struct CleanTarget {
     pub category: CleanerCategory,
     pub kind: TargetKind,
     pub paths: Vec<PathBuf>,
+    /// Rincian sub-lokasi yang terdeteksi secara dinamis di disk beserta ukuran & status centang masing-masing.
+    pub locations: Vec<DiscoveredLocation>,
     pub requires_admin: bool,
     pub watched_processes: Vec<&'static str>,
     pub running_processes: Vec<String>,
@@ -69,11 +80,92 @@ pub struct CleanTarget {
 impl CleanTarget {
     /// Mengembalikan folder pertama yang benar-benar ada di disk untuk tombol "Buka Folder".
     pub fn primary_existing_path(&self) -> Option<&PathBuf> {
-        self.paths.iter().find(|p| p.exists())
+        self.locations
+            .iter()
+            .find(|l| l.path.exists())
+            .map(|l| &l.path)
+            .or_else(|| self.paths.iter().find(|p| p.exists()))
     }
 
     pub fn is_locked_for_user(&self, is_admin: bool) -> bool {
         self.requires_admin && !is_admin
+    }
+
+    pub fn is_empty_after_scan(&self) -> bool {
+        self.scanned && self.size_bytes == 0 && self.file_count == 0
+    }
+
+    /// Total byte yang benar-benar dipilih (memperhitungkan checkbox per sub-lokasi).
+    pub fn selected_bytes(&self) -> u64 {
+        if !self.selected {
+            return 0;
+        }
+        if matches!(self.kind, TargetKind::RecycleBin) || self.locations.is_empty() {
+            return self.size_bytes;
+        }
+        self.locations
+            .iter()
+            .filter(|l| l.selected)
+            .map(|l| l.size_bytes)
+            .sum()
+    }
+
+    /// Total jumlah file yang benar-benar dipilih (memperhitungkan checkbox per sub-lokasi).
+    pub fn selected_files(&self) -> u64 {
+        if !self.selected {
+            return 0;
+        }
+        if matches!(self.kind, TargetKind::RecycleBin) || self.locations.is_empty() {
+            return self.file_count;
+        }
+        self.locations
+            .iter()
+            .filter(|l| l.selected)
+            .map(|l| l.file_count)
+            .sum()
+    }
+
+    /// Mengembalikan `(jumlah_dipilih, total_lokasi_berisi)` untuk menampilkan badge "Sebagian (M/N)".
+    pub fn partial_selection_counts(&self) -> Option<(usize, usize)> {
+        if self.locations.len() <= 1 {
+            return None;
+        }
+        let non_empty: Vec<&DiscoveredLocation> = self
+            .locations
+            .iter()
+            .filter(|l| !self.scanned || l.size_bytes > 0 || l.file_count > 0)
+            .collect();
+        let pool = if non_empty.is_empty() {
+            self.locations.iter().collect::<Vec<_>>()
+        } else {
+            non_empty
+        };
+        let total = pool.len();
+        let checked = pool.iter().filter(|l| l.selected).count();
+        if checked > 0 && checked < total {
+            Some((checked, total))
+        } else {
+            None
+        }
+    }
+
+    /// Menyetel status pilih target induk beserta seluruh sub-lokasi yang relevan.
+    pub fn set_all_selected(&mut self, val: bool) {
+        self.selected = val;
+        for loc in &mut self.locations {
+            if val {
+                loc.selected = !self.scanned || loc.size_bytes > 0 || loc.file_count > 0;
+            } else {
+                loc.selected = false;
+            }
+        }
+    }
+
+    /// Menyelaraskan status `target.selected` berdasarkan checkbox sub-lokasi.
+    pub fn sync_selected_from_locations(&mut self) {
+        if !self.locations.is_empty() {
+            self.selected = self.locations.iter().any(|l| l.selected);
+        }
     }
 
     /// Ringkasan path untuk ditampilkan di kartu target.
@@ -81,22 +173,39 @@ impl CleanTarget {
         if matches!(self.kind, TargetKind::RecycleBin) {
             return "Recycle Bin Windows (semua drive)".to_owned();
         }
-        let existing: Vec<String> = self
-            .paths
+        let active_locs: Vec<&DiscoveredLocation> = self
+            .locations
             .iter()
-            .filter(|p| p.exists())
-            .map(|p| p.display().to_string())
+            .filter(|l| !self.scanned || l.size_bytes > 0 || l.file_count > 0)
             .collect();
-        if !existing.is_empty() {
-            if existing.len() == 1 {
-                existing[0].clone()
+        if !active_locs.is_empty() {
+            if active_locs.len() == 1 {
+                active_locs[0].path.display().to_string()
             } else {
-                format!("{} (+{} lokasi)", existing[0], existing.len() - 1)
+                format!(
+                    "{} (+{} lokasi berisi)",
+                    active_locs[0].path.display(),
+                    active_locs.len() - 1
+                )
             }
-        } else if let Some(first) = self.paths.first() {
-            format!("{} (tidak ditemukan)", first.display())
         } else {
-            "Tidak ada profil/lokasi ditemukan".to_owned()
+            let existing: Vec<String> = self
+                .paths
+                .iter()
+                .filter(|p| p.exists())
+                .map(|p| p.display().to_string())
+                .collect();
+            if !existing.is_empty() {
+                if existing.len() == 1 {
+                    existing[0].clone()
+                } else {
+                    format!("{} (+{} lokasi)", existing[0], existing.len() - 1)
+                }
+            } else if let Some(first) = self.paths.first() {
+                format!("{} (tidak ditemukan)", first.display())
+            } else {
+                "Tidak ada lokasi ditemukan pada PC ini".to_owned()
+            }
         }
     }
 }
@@ -108,6 +217,7 @@ pub struct TargetScanOutcome {
     pub file_count: u64,
     pub skipped_reparse: u64,
     pub running_processes: Vec<String>,
+    pub locations: Vec<DiscoveredLocation>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,87 +270,281 @@ pub fn build_all_targets(cfg: &RapiDiskConfig) -> Vec<CleanTarget> {
     targets
 }
 
+fn build_labeled_locations(
+    labeled: Vec<(String, PathBuf)>,
+    default_selected: bool,
+) -> (Vec<PathBuf>, Vec<DiscoveredLocation>) {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    let mut locations = Vec::new();
+    for (label, path) in labeled {
+        let key = normalize_windows_path(&path);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        paths.push(path.clone());
+        locations.push(DiscoveredLocation {
+            label,
+            path,
+            size_bytes: 0,
+            file_count: 0,
+            selected: default_selected,
+        });
+    }
+    (paths, locations)
+}
+
+fn prettify_updater_label(folder_name: &str) -> String {
+    if folder_name.eq_ignore_ascii_case("squirreltemp") {
+        return "Squirrel Installer Temp".to_owned();
+    }
+    let stripped = folder_name
+        .strip_suffix("-updater")
+        .or_else(|| folder_name.strip_suffix("-Updater"))
+        .or_else(|| {
+            let lower = folder_name.to_ascii_lowercase();
+            lower
+                .strip_suffix("-updater")
+                .map(|s| &folder_name[..s.len()])
+        })
+        .unwrap_or(folder_name);
+    let nice: String = stripped
+        .split([' ', '_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if nice.is_empty() {
+        folder_name.to_owned()
+    } else {
+        format!("{nice} Updater")
+    }
+}
+
+/// Memindai 1 tingkat di `%LOCALAPPDATA%` secara dinamis untuk seluruh folder pembaruan
+/// berpola `*-updater` dan `SquirrelTemp` yang benar-benar ada di PC ini.
+pub fn discover_app_updater_dirs(local_app: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    if !local_app.exists() || is_reparse_point(local_app) {
+        return found;
+    }
+    if let Ok(entries) = fs::read_dir(local_app) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || is_reparse_point(&path) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with("-updater") || lower == "squirreltemp" {
+                found.push((prettify_updater_label(&name), path));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    found
+}
+
+/// Mendeteksi otomatis cache shader & driver GPU yang benar-benar terpasang (NVIDIA, AMD, Intel, DirectX).
+fn discover_gpu_cache_dirs(local_app: Option<&Path>) -> (String, String, Vec<(String, PathBuf)>) {
+    let mut found = Vec::new();
+    let mut vendors: Vec<&'static str> = Vec::new();
+
+    let mut push_if_exists = |vendor: &'static str, label: &str, path: PathBuf| {
+        if path.is_dir() && !is_reparse_point(&path) {
+            if !vendors.contains(&vendor) {
+                vendors.push(vendor);
+            }
+            found.push((label.to_owned(), path));
+        }
+    };
+
+    if let Some(la) = local_app {
+        push_if_exists("NVIDIA", "NVIDIA DXCache", la.join(r"NVIDIA\DXCache"));
+        push_if_exists("NVIDIA", "NVIDIA GLCache", la.join(r"NVIDIA\GLCache"));
+        push_if_exists("AMD", "AMD DxCache", la.join(r"AMD\DxCache"));
+        push_if_exists("AMD", "AMD GLCache", la.join(r"AMD\GLCache"));
+        push_if_exists("AMD", "AMD DxcCache", la.join(r"AMD\DxcCache"));
+        push_if_exists("Intel", "Intel ShaderCache", la.join(r"Intel\ShaderCache"));
+        push_if_exists("DirectX", "DirectX Shader Cache (D3DSCache)", la.join("D3DSCache"));
+    }
+    push_if_exists(
+        "NVIDIA",
+        "NVIDIA Driver Downloader",
+        PathBuf::from(r"C:\ProgramData\NVIDIA Corporation\Downloader"),
+    );
+
+    let title = if vendors.is_empty() {
+        "GPU Shader & Driver Cache".to_owned()
+    } else {
+        format!("GPU Shader & Driver Cache ({})", vendors.join(", "))
+    };
+    let desc = if vendors.is_empty() {
+        "Cache shader GPU (NVIDIA, AMD, Intel, DirectX) yang aman dibangun ulang otomatis."
+            .to_owned()
+    } else {
+        format!(
+            "Cache shader & sisa installer driver terdeteksi untuk {} (aman dibangun ulang otomatis).",
+            vendors.join(", ")
+        )
+    };
+    (title, desc, found)
+}
+
+/// Mendeteksi otomatis cache package manager developer yang benar-benar ada di disk.
+fn discover_dev_cache_dirs(
+    local_app: Option<&Path>,
+    roaming_app: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
+    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(la) = local_app {
+        candidates.push(("npm Cache (Local)", la.join("npm-cache")));
+        candidates.push(("pnpm Cache", la.join("pnpm-cache")));
+        candidates.push(("pip Cache", la.join(r"pip\Cache")));
+        candidates.push(("Yarn Cache", la.join(r"Yarn\Cache")));
+        candidates.push(("uv Cache", la.join(r"uv\cache")));
+        candidates.push(("NuGet v3 Cache", la.join(r"NuGet\v3-cache")));
+        candidates.push(("Go Build Cache", la.join("go-build")));
+    }
+    if let Some(ra) = roaming_app {
+        candidates.push(("npm Cache (Roaming)", ra.join("npm-cache")));
+    }
+    if let Some(up) = user_profile {
+        candidates.push(("Bun Package Cache", up.join(r".bun\install\cache")));
+        candidates.push(("Gradle Caches", up.join(r".gradle\caches")));
+    }
+
+    candidates
+        .into_iter()
+        .filter(|(_, p)| p.is_dir() && !is_reparse_point(p))
+        .map(|(label, p)| (label.to_owned(), p))
+        .collect()
+}
+
 pub fn build_custom_targets(cfg: &RapiDiskConfig) -> Vec<CleanTarget> {
     cfg.custom_targets
         .iter()
-        .map(|entry| CleanTarget {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-            description: "Folder target kustom yang ditambahkan pengguna.".to_owned(),
-            category: CleanerCategory::Custom,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: vec![PathBuf::from(&entry.path)],
-            requires_admin: false,
-            watched_processes: Vec::new(),
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
+        .map(|entry| {
+            let p = PathBuf::from(&entry.path);
+            let (paths, locations) =
+                build_labeled_locations(vec![(entry.name.clone(), p)], false);
+            CleanTarget {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                description: "Folder target kustom yang ditambahkan pengguna.".to_owned(),
+                category: CleanerCategory::Custom,
+                kind: TargetKind::Directories {
+                    allowed_extensions: None,
+                },
+                paths,
+                locations,
+                requires_admin: false,
+                watched_processes: Vec::new(),
+                running_processes: Vec::new(),
+                selected: false,
+                scanned: false,
+                size_bytes: 0,
+                file_count: 0,
+                skipped_reparse: 0,
+            }
         })
         .collect()
 }
 
-/// Grup 1 — Aman (*Safe Quick Clean* — dicentang default).
+/// Grup 1 — Aman (*Safe Quick Clean* — deteksi dinamis lintas PC; hanya yang > 0 B otomatis dicentang).
 pub fn build_safe_targets() -> Vec<CleanTarget> {
     let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let user_temp = std::env::var_os("TEMP")
         .or_else(|| std::env::var_os("TMP"))
         .map(PathBuf::from);
 
-    let mut temp_paths = Vec::new();
+    let mut temp_labeled = Vec::new();
     if let Some(t) = user_temp {
-        temp_paths.push(t);
+        temp_labeled.push(("User Temp (%TEMP%)".to_owned(), t));
     }
-    temp_paths.push(PathBuf::from(r"C:\Windows\Temp"));
+    temp_labeled.push(("Windows Temp".to_owned(), PathBuf::from(r"C:\Windows\Temp")));
+    let (temp_paths, temp_locs) = build_labeled_locations(temp_labeled, true);
 
-    let mut crash_paths = Vec::new();
+    let mut crash_labeled = Vec::new();
     if let Some(ref la) = local_app {
-        crash_paths.push(la.join("CrashDumps"));
+        crash_labeled.push(("Windows CrashDumps".to_owned(), la.join("CrashDumps")));
     }
+    let (crash_paths, crash_locs) = build_labeled_locations(crash_labeled, true);
 
-    let mut updater_paths = Vec::new();
-    if let Some(ref la) = local_app {
-        updater_paths.push(la.join("tiktok live studio-updater"));
-        updater_paths.push(la.join("antigravity-updater"));
-    }
+    let updater_labeled = local_app
+        .as_deref()
+        .map(discover_app_updater_dirs)
+        .unwrap_or_default();
+    let updater_desc = if updater_labeled.is_empty() {
+        "Sisa paket installer pembaruan otomatis aplikasi (*-updater & SquirrelTemp).".to_owned()
+    } else {
+        let preview_names: Vec<&str> = updater_labeled
+            .iter()
+            .take(4)
+            .map(|(lbl, _)| lbl.as_str())
+            .collect();
+        let extra = if updater_labeled.len() > 4 {
+            format!(" +{} lainnya", updater_labeled.len() - 4)
+        } else {
+            String::new()
+        };
+        format!(
+            "Sisa paket pembaruan terdeteksi: {}{extra}.",
+            preview_names.join(", ")
+        )
+    };
+    let (updater_paths, updater_locs) = build_labeled_locations(updater_labeled, true);
 
-    let mut nvidia_paths = Vec::new();
-    if let Some(ref la) = local_app {
-        nvidia_paths.push(la.join(r"NVIDIA\DXCache"));
-        nvidia_paths.push(la.join(r"NVIDIA\GLCache"));
-        nvidia_paths.push(la.join("D3DSCache"));
-    }
-    nvidia_paths.push(PathBuf::from(
-        r"C:\ProgramData\NVIDIA Corporation\Downloader",
-    ));
+    let (gpu_title, gpu_desc, gpu_labeled) = discover_gpu_cache_dirs(local_app.as_deref());
+    let (gpu_paths, gpu_locs) = build_labeled_locations(gpu_labeled, true);
 
-    let mut dev_paths = Vec::new();
-    if let Some(ref la) = local_app {
-        dev_paths.push(la.join("npm-cache"));
-        dev_paths.push(la.join("pnpm-cache"));
-        dev_paths.push(la.join(r"pip\Cache"));
-        dev_paths.push(la.join(r"Yarn\Cache"));
-        dev_paths.push(la.join(r"uv\cache"));
-    }
-    if let Some(ref ra) = roaming_app {
-        dev_paths.push(ra.join("npm-cache"));
-    }
+    let dev_labeled = discover_dev_cache_dirs(
+        local_app.as_deref(),
+        roaming_app.as_deref(),
+        user_profile.as_deref(),
+    );
+    let dev_desc = if dev_labeled.is_empty() {
+        "Cache unduhan package manager developer (npm, pnpm, pip, yarn, uv, NuGet, Go, Bun, Gradle)."
+            .to_owned()
+    } else {
+        let names: Vec<&str> = dev_labeled
+            .iter()
+            .take(5)
+            .map(|(l, _)| l.as_str())
+            .collect();
+        format!(
+            "Cache package manager terdeteksi: {} (aman dibangun ulang).",
+            names.join(", ")
+        )
+    };
+    let (dev_paths, dev_locs) = build_labeled_locations(dev_labeled, true);
+
+    let (adobe_tmp_paths, adobe_tmp_locs) = build_labeled_locations(
+        vec![("Adobe Installer Temp".to_owned(), PathBuf::from(r"C:\adobeTemp"))],
+        true,
+    );
 
     vec![
         CleanTarget {
-            id: "adobe_temp".to_owned(),
-            name: "Adobe Installer Temp".to_owned(),
-            description: "Sisa ekstraksi installer Adobe (ETR*.tmp & berkas sementara).".to_owned(),
+            id: "temp_files".to_owned(),
+            name: "Temporary Files (User & Windows)".to_owned(),
+            description: "File sementara aplikasi pengguna (%TEMP%) dan sistem (C:\\Windows\\Temp)."
+                .to_owned(),
             category: CleanerCategory::Safe,
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: dedup_paths(vec![PathBuf::from(r"C:\adobeTemp")]),
+            paths: temp_paths,
+            locations: temp_locs,
             requires_admin: false,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -251,15 +555,53 @@ pub fn build_safe_targets() -> Vec<CleanTarget> {
             skipped_reparse: 0,
         },
         CleanTarget {
-            id: "temp_files".to_owned(),
-            name: "Temporary Files (User & Windows)".to_owned(),
-            description: "File sementara aplikasi pengguna (%TEMP%) dan sistem (C:\\Windows\\Temp)."
-                .to_owned(),
+            id: "gpu_shader_cache".to_owned(),
+            name: gpu_title,
+            description: gpu_desc,
             category: CleanerCategory::Safe,
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: dedup_paths(temp_paths),
+            paths: gpu_paths,
+            locations: gpu_locs,
+            requires_admin: false,
+            watched_processes: Vec::new(),
+            running_processes: Vec::new(),
+            selected: true,
+            scanned: false,
+            size_bytes: 0,
+            file_count: 0,
+            skipped_reparse: 0,
+        },
+        CleanTarget {
+            id: "app_updaters".to_owned(),
+            name: "App Updaters Cache".to_owned(),
+            description: updater_desc,
+            category: CleanerCategory::Safe,
+            kind: TargetKind::Directories {
+                allowed_extensions: None,
+            },
+            paths: updater_paths,
+            locations: updater_locs,
+            requires_admin: false,
+            watched_processes: Vec::new(),
+            running_processes: Vec::new(),
+            selected: true,
+            scanned: false,
+            size_bytes: 0,
+            file_count: 0,
+            skipped_reparse: 0,
+        },
+        CleanTarget {
+            id: "dev_caches".to_owned(),
+            name: "Developer Package Caches".to_owned(),
+            description: dev_desc,
+            category: CleanerCategory::Safe,
+            kind: TargetKind::Directories {
+                allowed_extensions: None,
+            },
+            paths: dev_paths,
+            locations: dev_locs,
             requires_admin: false,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -277,7 +619,8 @@ pub fn build_safe_targets() -> Vec<CleanTarget> {
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: dedup_paths(crash_paths),
+            paths: crash_paths,
+            locations: crash_locs,
             requires_admin: false,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -288,55 +631,15 @@ pub fn build_safe_targets() -> Vec<CleanTarget> {
             skipped_reparse: 0,
         },
         CleanTarget {
-            id: "app_updaters".to_owned(),
-            name: "App Updaters Cache".to_owned(),
-            description: "Sisa paket installer pembaruan (TikTok LIVE Studio, Antigravity)."
-                .to_owned(),
+            id: "adobe_temp".to_owned(),
+            name: "Adobe Installer Temp".to_owned(),
+            description: "Sisa ekstraksi installer Adobe (ETR*.tmp & berkas sementara).".to_owned(),
             category: CleanerCategory::Safe,
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: dedup_paths(updater_paths),
-            requires_admin: false,
-            watched_processes: Vec::new(),
-            running_processes: Vec::new(),
-            selected: true,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "nvidia_cache".to_owned(),
-            name: "NVIDIA Shader & Downloader Cache".to_owned(),
-            description:
-                "Cache shader DXCache/D3DSCache dan sisa unduhan installer driver NVIDIA."
-                    .to_owned(),
-            category: CleanerCategory::Safe,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(nvidia_paths),
-            requires_admin: false,
-            watched_processes: Vec::new(),
-            running_processes: Vec::new(),
-            selected: true,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "dev_caches".to_owned(),
-            name: "Developer Package Caches".to_owned(),
-            description:
-                "Cache unduhan npm-cache, pnpm-cache, pip, yarn, dan uv (aman dibangun ulang)."
-                    .to_owned(),
-            category: CleanerCategory::Safe,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(dev_paths),
+            paths: adobe_tmp_paths,
+            locations: adobe_tmp_locs,
             requires_admin: false,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -349,137 +652,371 @@ pub fn build_safe_targets() -> Vec<CleanTarget> {
     ]
 }
 
-/// Grup 2 — Browser & Kreatif (*Perlu Konfirmasi* — tidak dicentang default).
+/// Menemukan folder cache berlabel ramah pada profil browser Chromium.
+fn discover_browser_cache_labeled(user_data_dir: &Path) -> Vec<(String, PathBuf)> {
+    discover_browser_cache_paths(user_data_dir)
+        .into_iter()
+        .map(|p| {
+            let rel = p
+                .strip_prefix(user_data_dir)
+                .map(|r| r.display().to_string().replace('\\', " · "))
+                .unwrap_or_else(|_| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                });
+            (rel, p)
+        })
+        .collect()
+}
+
+/// Menemukan folder `cache2` pada seluruh profil Mozilla Firefox (tidak menyentuh cookies/bookmarks/logins).
+fn discover_firefox_cache_labeled(local_app: &Path) -> Vec<(String, PathBuf)> {
+    let profiles_root = local_app.join(r"Mozilla\Firefox\Profiles");
+    let mut found = Vec::new();
+    if !profiles_root.is_dir() || is_reparse_point(&profiles_root) {
+        return found;
+    }
+    if let Ok(entries) = fs::read_dir(&profiles_root) {
+        for entry in entries.flatten() {
+            let prof = entry.path();
+            if !prof.is_dir() || is_reparse_point(&prof) {
+                continue;
+            }
+            let cache2 = prof.join("cache2");
+            if cache2.is_dir() && !is_reparse_point(&cache2) {
+                let pname = entry.file_name().to_string_lossy().into_owned();
+                found.push((format!("{pname} · cache2"), cache2));
+            }
+        }
+    }
+    found
+}
+
+/// Grup 2 — Browser, Aplikasi Populer & Kreatif (*Perlu Konfirmasi* — deteksi dinamis lintas PC).
 pub fn build_browser_creative_targets() -> Vec<CleanTarget> {
     let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
+    let mut targets = Vec::new();
 
-    let mut adobe_paths = Vec::new();
+    // 1. Adobe Media Cache
+    let mut adobe_labeled = Vec::new();
     if let Some(ref ra) = roaming_app {
         let common = ra.join(r"Adobe\Common");
-        adobe_paths.push(common.join("Media Cache"));
-        adobe_paths.push(common.join("Media Cache Files"));
-        adobe_paths.push(common.join("Peak Files"));
-        adobe_paths.push(common.join("Team Projects Cache"));
+        for (lbl, sub) in [
+            ("Media Cache", "Media Cache"),
+            ("Media Cache Files", "Media Cache Files"),
+            ("Peak Files", "Peak Files"),
+            ("Team Projects Cache", "Team Projects Cache"),
+        ] {
+            let p = common.join(sub);
+            if p.is_dir() && !is_reparse_point(&p) {
+                adobe_labeled.push((lbl.to_owned(), p));
+            }
+        }
+    }
+    let (adobe_paths, adobe_locs) = build_labeled_locations(adobe_labeled, false);
+    targets.push(CleanTarget {
+        id: "adobe_media_cache".to_owned(),
+        name: "Adobe Media Cache".to_owned(),
+        description:
+            "Cache media & peak files After Effects, Premiere Pro, dan Photoshop (akan dibuat ulang otomatis)."
+                .to_owned(),
+        category: CleanerCategory::BrowserCreative,
+        kind: TargetKind::Directories {
+            allowed_extensions: None,
+        },
+        paths: adobe_paths,
+        locations: adobe_locs,
+        requires_admin: false,
+        watched_processes: vec!["AfterFX.exe", "Photoshop.exe", "Adobe Premiere Pro.exe"],
+        running_processes: Vec::new(),
+        selected: false,
+        scanned: false,
+        size_bytes: 0,
+        file_count: 0,
+        skipped_reparse: 0,
+    });
+
+    // 2. Browser Chromium (Chrome, Edge, Brave, Opera/GX, Vivaldi) & Firefox
+    let chromium_specs: &[(&str, &str, &str, &[&str], bool)] = &[
+        (
+            "browser_chrome",
+            "Google Chrome Cache (Multi-Profil)",
+            r"Google\Chrome\User Data",
+            &["chrome.exe"],
+            true,
+        ),
+        (
+            "browser_edge",
+            "Microsoft Edge Cache (Multi-Profil)",
+            r"Microsoft\Edge\User Data",
+            &["msedge.exe"],
+            true,
+        ),
+        (
+            "browser_brave",
+            "Brave Browser Cache (Multi-Profil)",
+            r"BraveSoftware\Brave-Browser\User Data",
+            &["brave.exe"],
+            false,
+        ),
+        (
+            "browser_vivaldi",
+            "Vivaldi Browser Cache (Multi-Profil)",
+            r"Vivaldi\User Data",
+            &["vivaldi.exe"],
+            false,
+        ),
+    ];
+
+    for &(id, name, rel_user_data, procs, always_register) in chromium_specs {
+        let labeled = local_app
+            .as_ref()
+            .map(|la| discover_browser_cache_labeled(&la.join(rel_user_data)))
+            .unwrap_or_default();
+        if always_register || !labeled.is_empty() {
+            let (paths, locations) = build_labeled_locations(labeled, false);
+            targets.push(CleanTarget {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description:
+                    "Khusus folder Cache, Code Cache & GPUCache seluruh profil — cookies, password & bookmark tetap aman."
+                        .to_owned(),
+                category: CleanerCategory::BrowserCreative,
+                kind: TargetKind::Directories {
+                    allowed_extensions: None,
+                },
+                paths,
+                locations,
+                requires_admin: false,
+                watched_processes: procs.to_vec(),
+                running_processes: Vec::new(),
+                selected: false,
+                scanned: false,
+                size_bytes: 0,
+                file_count: 0,
+                skipped_reparse: 0,
+            });
+        }
     }
 
-    let chrome_paths = local_app
-        .as_ref()
-        .map(|la| discover_browser_cache_paths(&la.join(r"Google\Chrome\User Data")))
-        .unwrap_or_default();
-    let edge_paths = local_app
-        .as_ref()
-        .map(|la| discover_browser_cache_paths(&la.join(r"Microsoft\Edge\User Data")))
-        .unwrap_or_default();
-    let brave_paths = local_app
-        .as_ref()
-        .map(|la| discover_browser_cache_paths(&la.join(r"BraveSoftware\Brave-Browser\User Data")))
-        .unwrap_or_default();
+    // Opera & Opera GX (cache di %LOCALAPPDATA%\Opera Software\...)
+    if let Some(ref la) = local_app {
+        let mut opera_labeled = Vec::new();
+        for (lbl, rel) in [
+            ("Opera Stable · Cache", r"Opera Software\Opera Stable\Cache\Cache_Data"),
+            ("Opera Stable · Cache", r"Opera Software\Opera Stable\Cache"),
+            ("Opera GX · Cache", r"Opera Software\Opera GX Stable\Cache\Cache_Data"),
+            ("Opera GX · Cache", r"Opera Software\Opera GX Stable\Cache"),
+        ] {
+            let p = la.join(rel);
+            if p.is_dir() && !is_reparse_point(&p) {
+                opera_labeled.push((lbl.to_owned(), p));
+            }
+        }
+        if !opera_labeled.is_empty() {
+            let (paths, locations) = build_labeled_locations(opera_labeled, false);
+            targets.push(CleanTarget {
+                id: "browser_opera".to_owned(),
+                name: "Opera / Opera GX Cache".to_owned(),
+                description:
+                    "Khusus folder cache browser Opera — cookies, password & bookmark tetap aman."
+                        .to_owned(),
+                category: CleanerCategory::BrowserCreative,
+                kind: TargetKind::Directories {
+                    allowed_extensions: None,
+                },
+                paths,
+                locations,
+                requires_admin: false,
+                watched_processes: vec!["opera.exe"],
+                running_processes: Vec::new(),
+                selected: false,
+                scanned: false,
+                size_bytes: 0,
+                file_count: 0,
+                skipped_reparse: 0,
+            });
+        }
 
-    vec![
-        CleanTarget {
-            id: "adobe_media_cache".to_owned(),
-            name: "Adobe Media Cache".to_owned(),
-            description:
-                "Cache media & peak files After Effects, Premiere Pro, dan Photoshop (akan dibuat ulang otomatis)."
-                    .to_owned(),
-            category: CleanerCategory::BrowserCreative,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(adobe_paths),
-            requires_admin: false,
-            watched_processes: vec!["AfterFX.exe", "Photoshop.exe", "Adobe Premiere Pro.exe"],
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "browser_chrome".to_owned(),
-            name: "Google Chrome Cache (Multi-Profil)".to_owned(),
-            description:
-                "Khusus folder Cache, Code Cache & GPUCache seluruh profil — tidak menyentuh cookies, password, atau bookmark."
-                    .to_owned(),
-            category: CleanerCategory::BrowserCreative,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(chrome_paths),
-            requires_admin: false,
-            watched_processes: vec!["chrome.exe"],
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "browser_edge".to_owned(),
-            name: "Microsoft Edge Cache (Multi-Profil)".to_owned(),
-            description:
-                "Khusus folder Cache, Code Cache & GPUCache seluruh profil — cookies, password & bookmark tetap aman."
-                    .to_owned(),
-            category: CleanerCategory::BrowserCreative,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(edge_paths),
-            requires_admin: false,
-            watched_processes: vec!["msedge.exe"],
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "browser_brave".to_owned(),
-            name: "Brave Browser Cache (Multi-Profil)".to_owned(),
-            description:
-                "Khusus folder Cache, Code Cache & GPUCache seluruh profil — cookies, password & bookmark tetap aman."
-                    .to_owned(),
-            category: CleanerCategory::BrowserCreative,
-            kind: TargetKind::Directories {
-                allowed_extensions: None,
-            },
-            paths: dedup_paths(brave_paths),
-            requires_admin: false,
-            watched_processes: vec!["brave.exe"],
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-        CleanTarget {
-            id: "empty_recycle_bin".to_owned(),
-            name: "Kosongkan Recycle Bin".to_owned(),
-            description:
-                "Mengosongkan seluruh berkas di Recycle Bin Windows (tidak dapat dibatalkan setelah dikosongkan)."
-                    .to_owned(),
-            category: CleanerCategory::BrowserCreative,
-            kind: TargetKind::RecycleBin,
-            paths: Vec::new(),
-            requires_admin: false,
-            watched_processes: Vec::new(),
-            running_processes: Vec::new(),
-            selected: false,
-            scanned: false,
-            size_bytes: 0,
-            file_count: 0,
-            skipped_reparse: 0,
-        },
-    ]
+        // Mozilla Firefox (khusus cache2)
+        let ff_labeled = discover_firefox_cache_labeled(la);
+        if !ff_labeled.is_empty() {
+            let (paths, locations) = build_labeled_locations(ff_labeled, false);
+            targets.push(CleanTarget {
+                id: "browser_firefox".to_owned(),
+                name: "Mozilla Firefox Cache (Multi-Profil)".to_owned(),
+                description:
+                    "Khusus folder cache2 seluruh profil Firefox — bookmark, cookies & password tetap aman."
+                        .to_owned(),
+                category: CleanerCategory::BrowserCreative,
+                kind: TargetKind::Directories {
+                    allowed_extensions: None,
+                },
+                paths,
+                locations,
+                requires_admin: false,
+                watched_processes: vec!["firefox.exe"],
+                running_processes: Vec::new(),
+                selected: false,
+                scanned: false,
+                size_bytes: 0,
+                file_count: 0,
+                skipped_reparse: 0,
+            });
+        }
+    }
+
+    // 3. Cache Aplikasi Desktop Populer (muncul dinamis hanya jika foldernya ada di PC ini)
+    let mut push_app_target = |id: &str,
+                               name: &str,
+                               desc: &str,
+                               procs: &[&'static str],
+                               candidates: Vec<(&str, PathBuf)>| {
+        let existing: Vec<(String, PathBuf)> = candidates
+            .into_iter()
+            .filter(|(_, p)| p.is_dir() && !is_reparse_point(p))
+            .map(|(l, p)| (l.to_owned(), p))
+            .collect();
+        if !existing.is_empty() {
+            let (paths, locations) = build_labeled_locations(existing, false);
+            targets.push(CleanTarget {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: desc.to_owned(),
+                category: CleanerCategory::BrowserCreative,
+                kind: TargetKind::Directories {
+                    allowed_extensions: None,
+                },
+                paths,
+                locations,
+                requires_admin: false,
+                watched_processes: procs.to_vec(),
+                running_processes: Vec::new(),
+                selected: false,
+                scanned: false,
+                size_bytes: 0,
+                file_count: 0,
+                skipped_reparse: 0,
+            });
+        }
+    };
+
+    if let Some(ref ra) = roaming_app {
+        push_app_target(
+            "app_discord_cache",
+            "Discord Media & Web Cache",
+            "Cache gambar/video sementara Discord (akun & chat tetap aman di server).",
+            &["Discord.exe"],
+            vec![
+                ("Discord Cache", ra.join(r"discord\Cache\Cache_Data")),
+                ("Discord Code Cache", ra.join(r"discord\Code Cache")),
+                ("Discord GPUCache", ra.join(r"discord\GPUCache")),
+            ],
+        );
+        push_app_target(
+            "app_vscode_cache",
+            "Visual Studio Code Cache",
+            "Cache aset & bytecode sementara VS Code (ekstensi & pengaturan tetap aman).",
+            &["Code.exe"],
+            vec![
+                ("VS Code Cache", ra.join(r"Code\Cache\Cache_Data")),
+                ("VS Code CachedData", ra.join(r"Code\CachedData")),
+                ("VS Code Code Cache", ra.join(r"Code\Code Cache")),
+                ("VS Code GPUCache", ra.join(r"Code\GPUCache")),
+            ],
+        );
+    }
+
+    if let Some(ref la) = local_app {
+        push_app_target(
+            "app_spotify_cache",
+            "Spotify Audio & Media Cache",
+            "Cache pemutaran sementara Spotify (playlist & akun tetap aman).",
+            &["Spotify.exe"],
+            vec![("Spotify Storage Cache", la.join(r"Spotify\Storage"))],
+        );
+        push_app_target(
+            "app_steam_cache",
+            "Steam Browser Cache",
+            "Cache tampilan toko/komunitas Steam (file game & save data tidak tersentuh).",
+            &["steam.exe"],
+            vec![("Steam htmlcache", la.join(r"Steam\htmlcache"))],
+        );
+        push_app_target(
+            "app_capcut_cache",
+            "CapCut Media Cache",
+            "Cache sementara pratinjau/render CapCut (file proyek utama tidak tersentuh).",
+            &["CapCut.exe"],
+            vec![("CapCut User Data Cache", la.join(r"CapCut\User Data\Cache"))],
+        );
+    }
+
+    // 4. Recycle Bin Windows
+    targets.push(CleanTarget {
+        id: "empty_recycle_bin".to_owned(),
+        name: "Kosongkan Recycle Bin".to_owned(),
+        description:
+            "Mengosongkan seluruh berkas di Recycle Bin Windows (tidak dapat dibatalkan setelah dikosongkan)."
+                .to_owned(),
+        category: CleanerCategory::BrowserCreative,
+        kind: TargetKind::RecycleBin,
+        paths: Vec::new(),
+        locations: Vec::new(),
+        requires_admin: false,
+        watched_processes: Vec::new(),
+        running_processes: Vec::new(),
+        selected: false,
+        scanned: false,
+        size_bytes: 0,
+        file_count: 0,
+        skipped_reparse: 0,
+    });
+
+    targets
 }
 
 /// Grup 3 — Sistem (*Memerlukan Mode Administrator*).
 pub fn build_system_targets() -> Vec<CleanTarget> {
+    let (deliv_paths, deliv_locs) = build_labeled_locations(
+        vec![(
+            "DeliveryOptimization Cache".to_owned(),
+            PathBuf::from(
+                r"C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
+            ),
+        )],
+        false,
+    );
+    let (panther_paths, panther_locs) = build_labeled_locations(
+        vec![("Windows Panther Logs".to_owned(), PathBuf::from(r"C:\Windows\Panther"))],
+        false,
+    );
+    let (wu_paths, wu_locs) = build_labeled_locations(
+        vec![(
+            "SoftwareDistribution Download".to_owned(),
+            PathBuf::from(r"C:\Windows\SoftwareDistribution\Download"),
+        )],
+        false,
+    );
+    let (wer_paths, wer_locs) = build_labeled_locations(
+        vec![
+            (
+                "WER ReportQueue".to_owned(),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue"),
+            ),
+            (
+                "WER ReportArchive".to_owned(),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"),
+            ),
+            (
+                "WER Temp".to_owned(),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\Temp"),
+            ),
+        ],
+        false,
+    );
+
     vec![
         CleanTarget {
             id: "sys_delivery_opt".to_owned(),
@@ -490,9 +1027,8 @@ pub fn build_system_targets() -> Vec<CleanTarget> {
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: vec![PathBuf::from(
-                r"C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
-            )],
+            paths: deliv_paths,
+            locations: deliv_locs,
             requires_admin: true,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -512,7 +1048,8 @@ pub fn build_system_targets() -> Vec<CleanTarget> {
             kind: TargetKind::Directories {
                 allowed_extensions: Some(PANTHER_EXTENSIONS),
             },
-            paths: vec![PathBuf::from(r"C:\Windows\Panther")],
+            paths: panther_paths,
+            locations: panther_locs,
             requires_admin: true,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -532,7 +1069,8 @@ pub fn build_system_targets() -> Vec<CleanTarget> {
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: vec![PathBuf::from(r"C:\Windows\SoftwareDistribution\Download")],
+            paths: wu_paths,
+            locations: wu_locs,
             requires_admin: true,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -551,11 +1089,8 @@ pub fn build_system_targets() -> Vec<CleanTarget> {
             kind: TargetKind::Directories {
                 allowed_extensions: None,
             },
-            paths: vec![
-                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue"),
-                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"),
-                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\Temp"),
-            ],
+            paths: wer_paths,
+            locations: wer_locs,
             requires_admin: true,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -616,18 +1151,6 @@ pub fn discover_browser_cache_paths(user_data_dir: &Path) -> Vec<PathBuf> {
     }
 
     found
-}
-
-fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for p in paths {
-        let key = normalize_windows_path(&p);
-        if !key.is_empty() && seen.insert(key) {
-            out.push(p);
-        }
-    }
-    out
 }
 
 fn matches_allowed_extension(path: &Path, allowed: Option<&[&str]>) -> bool {
@@ -793,6 +1316,7 @@ pub fn scan_single_target(
             file_count,
             skipped_reparse: 0,
             running_processes: running_matches,
+            locations: Vec::new(),
         };
     }
 
@@ -801,42 +1325,68 @@ pub fn scan_single_target(
         TargetKind::RecycleBin => None,
     };
 
-    let mut size_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
-    let mut skipped_reparse: u64 = 0;
+    let candidate_locations: Vec<(String, PathBuf, bool)> = if !target.locations.is_empty() {
+        target
+            .locations
+            .iter()
+            .map(|l| (l.label.clone(), l.path.clone(), l.selected))
+            .collect()
+    } else {
+        target
+            .paths
+            .iter()
+            .map(|p| {
+                let lbl = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| p.display().to_string());
+                (lbl, p.clone(), target.selected)
+            })
+            .collect()
+    };
 
-    for root in &target.paths {
+    let mut total_size: u64 = 0;
+    let mut total_files: u64 = 0;
+    let mut total_reparse: u64 = 0;
+    let mut scanned_locations: Vec<DiscoveredLocation> = Vec::new();
+
+    for (label, root, prev_selected) in candidate_locations {
         if !root.exists() {
             continue;
         }
-        if is_reparse_point(root) {
-            skipped_reparse += 1;
+        if is_reparse_point(&root) {
+            total_reparse += 1;
             continue;
         }
-        let Ok(entries) = fs::read_dir(root) else {
+        let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
+
+        let mut loc_size: u64 = 0;
+        let mut loc_files: u64 = 0;
+        let mut loc_reparse: u64 = 0;
 
         let mut stack: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             match check_delete_safety(&path, whitelist) {
                 SafetyDecision::Allowed => stack.push(path),
-                SafetyDecision::SkippedReparsePoint => skipped_reparse += 1,
+                SafetyDecision::SkippedReparsePoint => loc_reparse += 1,
                 SafetyDecision::DeniedProtected(_) | SafetyDecision::DeniedWhitelist(_) => {}
             }
         }
 
         while let Some(current) = stack.pop() {
             if is_reparse_point(&current) {
-                skipped_reparse += 1;
+                loc_reparse += 1;
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&current) else {
                 continue;
             };
             if meta.file_type().is_symlink() {
-                skipped_reparse += 1;
+                loc_reparse += 1;
                 continue;
             }
             if meta.is_dir() {
@@ -845,25 +1395,46 @@ pub fn scan_single_target(
                         let sub_path = sub.path();
                         match check_delete_safety(&sub_path, whitelist) {
                             SafetyDecision::Allowed => stack.push(sub_path),
-                            SafetyDecision::SkippedReparsePoint => skipped_reparse += 1,
+                            SafetyDecision::SkippedReparsePoint => loc_reparse += 1,
                             SafetyDecision::DeniedProtected(_)
                             | SafetyDecision::DeniedWhitelist(_) => {}
                         }
                     }
                 }
             } else if meta.is_file() && matches_allowed_extension(&current, allowed_exts) {
-                file_count += 1;
-                size_bytes = size_bytes.saturating_add(file_size_on_disk(&current, meta.len()));
+                loc_files += 1;
+                loc_size = loc_size.saturating_add(file_size_on_disk(&current, meta.len()));
             }
         }
+
+        total_size = total_size.saturating_add(loc_size);
+        total_files = total_files.saturating_add(loc_files);
+        total_reparse = total_reparse.saturating_add(loc_reparse);
+
+        let has_content = loc_size > 0 || loc_files > 0;
+        scanned_locations.push(DiscoveredLocation {
+            label,
+            path: root,
+            size_bytes: loc_size,
+            file_count: loc_files,
+            selected: prev_selected && has_content,
+        });
     }
+
+    scanned_locations.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
 
     TargetScanOutcome {
         id: target.id.clone(),
-        size_bytes,
-        file_count,
-        skipped_reparse,
+        size_bytes: total_size,
+        file_count: total_files,
+        skipped_reparse: total_reparse,
         running_processes: running_matches,
+        locations: scanned_locations,
     }
 }
 
@@ -899,7 +1470,18 @@ pub fn execute_clean(
             TargetKind::RecycleBin => None,
         };
 
-        for root in &target.paths {
+        let active_roots: Vec<&PathBuf> = if !target.locations.is_empty() {
+            target
+                .locations
+                .iter()
+                .filter(|l| l.selected)
+                .map(|l| &l.path)
+                .collect()
+        } else {
+            target.paths.iter().collect()
+        };
+
+        for root in active_roots {
             if !root.exists() {
                 continue;
             }
@@ -1154,6 +1736,7 @@ mod tests {
                 allowed_extensions: exts,
             },
             paths,
+            locations: Vec::new(),
             requires_admin: false,
             watched_processes: Vec::new(),
             running_processes: Vec::new(),
@@ -1278,5 +1861,83 @@ mod tests {
         assert_eq!(report.files_processed, 0);
         assert_eq!(report.reclaimed_bytes, 0);
         assert!(report.skipped_protected > 0);
+    }
+
+    #[test]
+    fn test_discover_app_updaters_dynamic_patterns() {
+        let root = make_temp_test_dir("updaters");
+        fs::create_dir_all(root.join("discord-updater")).unwrap();
+        fs::create_dir_all(root.join("my_custom_app-updater")).unwrap();
+        fs::create_dir_all(root.join("SquirrelTemp")).unwrap();
+        fs::create_dir_all(root.join("NormalDocuments")).unwrap();
+
+        let found = discover_app_updater_dirs(&root);
+        assert_eq!(found.len(), 3);
+        let labels: Vec<&str> = found.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(labels.contains(&"Discord Updater"));
+        assert!(labels.contains(&"My Custom App Updater"));
+        assert!(labels.contains(&"Squirrel Installer Temp"));
+        assert!(!labels.iter().any(|l| l.contains("Normal")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_per_location_selection_and_partial_clean() {
+        let root = make_temp_test_dir("partial_loc");
+        let loc_a = root.join("loc_a");
+        let loc_b = root.join("loc_b");
+        fs::create_dir_all(&loc_a).unwrap();
+        fs::create_dir_all(&loc_b).unwrap();
+        let fa = loc_a.join("a.tmp");
+        let fb = loc_b.join("b.tmp");
+        fs::write(&fa, vec![1u8; 4096]).unwrap();
+        fs::write(&fb, vec![2u8; 8192]).unwrap();
+
+        let mut target = make_dir_target("multi", vec![loc_a.clone(), loc_b.clone()], None);
+        let outcome = scan_single_target(&target, &[], &HashSet::new());
+        target.locations = outcome.locations;
+        target.size_bytes = outcome.size_bytes;
+        target.file_count = outcome.file_count;
+        target.scanned = true;
+        target.sync_selected_from_locations();
+
+        assert_eq!(target.locations.len(), 2);
+        // Uncheck loc_b (yang lebih besar, index 0 karena urut terbesar)
+        assert_eq!(target.locations[0].path, loc_b);
+        target.locations[0].selected = false;
+        target.sync_selected_from_locations();
+
+        assert!(target.selected);
+        assert_eq!(target.partial_selection_counts(), Some((1, 2)));
+        assert_eq!(target.selected_files(), 1);
+        assert!(target.selected_bytes() < target.size_bytes);
+
+        let report = execute_clean(&[target], CleanMode::Permanent, &[], false);
+        assert_eq!(report.files_processed, 1);
+        assert!(!fa.exists(), "loc_a yang dicentang harus terhapus");
+        assert!(fb.exists(), "loc_b yang tidak dicentang tidak boleh terhapus");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_empty_safe_target_not_auto_selected() {
+        let root = make_temp_test_dir("empty_safe");
+        let empty_dir = root.join("empty_sub");
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        let mut target = make_dir_target("empty_t", vec![empty_dir], None);
+        let outcome = scan_single_target(&target, &[], &HashSet::new());
+        target.locations = outcome.locations;
+        target.size_bytes = outcome.size_bytes;
+        target.file_count = outcome.file_count;
+        target.scanned = true;
+        target.sync_selected_from_locations();
+
+        assert!(target.is_empty_after_scan());
+        assert!(!target.selected, "Target 0 B tidak boleh otomatis tercentang");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
