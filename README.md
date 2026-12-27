@@ -2,9 +2,9 @@
 
 <h1 align="center">RapiDisk</h1>
 
-<p align="center"><b>Aplikasi desktop Windows ringan berbasis 100% Pure Rust untuk optimasi penyimpanan &amp; analisis disk visual.</b><br>
-Pembersihan terkurasi yang aman, Interactive Squarified Treemap, pratinjau foto/video, dan pemeliharaan sistem.<br>
-Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, WebView, maupun FFmpeg eksternal.</p>
+<p align="center"><b>Aplikasi desktop Windows ringan berbasis 100% Pure Rust untuk optimasi penyimpanan, analisis disk visual, &amp; salin file berkecepatan tinggi.</b><br>
+Pembersih dinamis lintas PC, Interactive Squarified Treemap &amp; Flat File View, pratinjau foto/video, mesin Salin Cepat, dan pemeliharaan sistem.<br>
+Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebView, maupun FFmpeg eksternal.</p>
 
 <p align="center">
   <a href="https://github.com/reksipangkey/RapiDisk/releases/latest"><img src="https://img.shields.io/github/v/release/reksipangkey/RapiDisk?label=latest&style=flat-square" alt="Latest release"></a>
@@ -15,17 +15,17 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
 <p align="center">
   <a href="https://github.com/reksipangkey/RapiDisk/releases/latest"><b>Download untuk Windows</b></a> &nbsp;·&nbsp;
   <a href="#download"><b>Installer &amp; Portable</b></a> &nbsp;·&nbsp;
-  <a href="#preview">Preview</a> &nbsp;·&nbsp;
+  <a href="#fitur-utama">Fitur Utama</a> &nbsp;·&nbsp;
+  <a href="#pintasan-keyboard">Pintasan Keyboard</a> &nbsp;·&nbsp;
   <a href="#cara-build-windows-x86_64">Cara Build</a> &nbsp;·&nbsp;
-  <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
-  <a href="docs/PRD.md">Dokumentasi</a>
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <!-- TODO: Tambahkan gambar hero preview ke assets/preview-home.webp lalu hapus komentar ini
 <p align="center"><img src="assets/preview-home.webp" alt="Tampilan utama RapiDisk: Dasbor Drive dan Potensi Optimasi" width="760"></p>
 -->
 
-**Di halaman ini:** [Download](#download) · [Preview](#preview) · [Fitur Utama](#fitur-utama-v10) · [Guardrail Keamanan](#guardrail-keamanan) · [Cara Build](#cara-build-windows-x86_64) · [Dokumentasi](#dokumentasi)
+**Di halaman ini:** [Download](#download) · [Preview](#preview) · [Fitur Utama](#fitur-utama) · [Pintasan Keyboard](#pintasan-keyboard) · [Guardrail Keamanan](#guardrail-keamanan) · [Cara Build](#cara-build-windows-x86_64) · [Dokumentasi](#dokumentasi)
 
 ---
 
@@ -34,7 +34,7 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
 | Sistem | Unduh | Catatan |
 |---|---|---|
 | **Windows 10 / 11** (64-bit) | [**Installer (Setup)**](https://github.com/reksipangkey/RapiDisk/releases/latest) | Disarankan: `RapiDisk-vX.Y.Z-setup-x64.exe`, memasang shortcut Start Menu & Uninstaller otomatis |
-| | [**Portable (`.exe`)**](https://github.com/reksipangkey/RapiDisk/releases/latest) | `RapiDisk-vX.Y.Z-portable-x64.exe` (< 5 MB), langsung dijalankan tanpa instalasi |
+| | [**Portable (`.exe`)**](https://github.com/reksipangkey/RapiDisk/releases/latest) | `RapiDisk-vX.Y.Z-portable-x64.exe` (~5 MB), langsung dijalankan tanpa instalasi |
 | | [`SHA256SUMS.txt`](https://github.com/reksipangkey/RapiDisk/releases/latest) | Hash SHA-256 resmi untuk memverifikasi integritas file rilis |
 
 - **Windows SmartScreen:** Saat pertama kali menjalankan installer/portable, Windows SmartScreen mungkin menampilkan peringatan karena binary belum ditandatangani sertifikat berbayar — klik **More info → Run anyway**.
@@ -53,49 +53,76 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
 
 <table>
 <tr>
-<td width="50%"><img src="assets/shot-cleaner.webp" alt="Pembersih Terkurasi RapiDisk"><br><sub><b>Pembersih Terkurasi</b>: kategori Aman, Browser &amp; Kreatif, hingga Sistem</sub></td>
-<td width="50%"><img src="assets/shot-treemap.webp" alt="Analisis Disk Visual Interactive Squarified Treemap"><br><sub><b>Analisis Disk Visual</b>: Squarified Treemap interaktif &amp; sparse-aware</sub></td>
+<td width="50%"><img src="assets/shot-cleaner.webp" alt="Pembersih Terkurasi Dinamis RapiDisk"><br><sub><b>Pembersih Dinamis</b>: deteksi otomatis lintas PC &amp; kartu expandable per lokasi</sub></td>
+<td width="50%"><img src="assets/shot-treemap.webp" alt="Analisis Disk Visual Interactive Squarified Treemap"><br><sub><b>Analisis Disk Visual</b>: Squarified Treemap interaktif, Flat View &amp; sparse-aware</sub></td>
 </tr>
 <tr>
+<td><img src="assets/shot-fastcopy.webp" alt="Salin Cepat dengan grafik kecepatan live"><br><sub><b>Salin Cepat</b>: pipeline 8 MB, worker paralel, Instant Move &amp; grafik MB/s</sub></td>
 <td><img src="assets/shot-preview.webp" alt="File Preview dan Modal Lightbox foto serta video"><br><sub><b>File Preview &amp; Lightbox</b>: pratinjau foto, thumbnail &amp; metadata video</sub></td>
-<td><img src="assets/shot-maintenance.webp" alt="Pemeliharaan Windows dan Auto-Relokasi Cache"><br><sub><b>Pemeliharaan &amp; Relokasi</b>: WinSxS, Compact OS, serta auto-relokasi cache</sub></td>
 </tr>
 </table>
 -->
 
 ---
 
-## Fitur Utama (v1.0)
+## Fitur Utama
 
 ### 1. Dasbor Drive (*Overview*)
-- Pemantauan real-time seluruh drive lokal/USB dengan **Donut Gauge** melingkar (`egui::Painter`) dan indikator kesehatan (**Sehat** ≥ 25%, **Waspada** 15%–24%, **Kritis** < 15%).
-- **Hero Card "Potensi Optimasi"** menampilkan potensi ruang siap dibersihkan per kategori (*Aman*, *Browser & Kreatif*, *Sistem*) serta **Total Pernah Dihemat** kumulatif lintas sesi.
+- Pemantauan real-time seluruh drive lokal/USB dengan **Donut Gauge** melingkar beranimasi (`egui::Painter`) dan indikator kesehatan (**Sehat** ≥ 25%, **Waspada** 15%–24%, **Kritis** < 15%).
+- **Hero Card "Potensi Optimasi"** menampilkan animasi *count-up* KPI, bar komposisi kategori (*Aman*, *Browser & Kreatif*, *Sistem*), serta **Total Pernah Dihemat** kumulatif lintas sesi.
 
-### 2. Pembersih Terkurasi (*Curated Cleaner*)
-- **Aman (*Safe Quick Clean*):** Adobe Installer Temp, User & Windows Temp, CrashDumps, App Updaters, NVIDIA Shader & Downloader Cache, dan Developer Caches (`npm`, `pnpm`, `pip`, `yarn`, `uv`).
-- **Browser & Kreatif:** Adobe Media Cache, cache multi-profil **Chrome / Edge / Brave** (khusus folder cache — *cookies*, *password*, dan *bookmark* tetap aman), serta **Kosongkan & Buka Recycle Bin**, lengkap dengan **deteksi proses aktif** (*read-only*, tanpa *force-close*).
+### 2. Pembersih Terkurasi Dinamis (*Dynamic Cleaner*)
+- **Deteksi Dinamis Lintas PC:** Otomatis memindai folder cache aman yang benar-benar ada pada perangkat saat ini — meliputi seluruh folder `*-updater` & `SquirrelTemp` di `%LOCALAPPDATA%`, cache GPU sesuai vendor (**NVIDIA**, **AMD**, **Intel**, **DirectX**), developer caches (**npm**, **pnpm**, **pip**, **Yarn**, **uv**, **NuGet**, **Go**, **Bun**, **Gradle**), cache multi-profil browser (**Chrome**, **Edge**, **Brave**, **Opera / Opera GX**, **Vivaldi**, **Mozilla Firefox `cache2`** — *cookies*, *password*, dan *bookmark* tetap aman), serta cache aplikasi desktop populer (**Adobe**, **Discord**, **Spotify**, **VS Code**, **Steam**, **CapCut**) lengkap dengan **deteksi proses aktif** (*read-only*).
+- **Tampil Sesuai Temuan & Kartu Expandable:** Target kosong (`0 B`) disembunyikan secara default (tersedia toggle *"Tampilkan target kosong"*) dan diurutkan dari terbesar ke terkecil. Setiap kartu target dapat di-expand untuk melihat rincian tiap folder temuan, membuka folder spesifik, serta mencentang/mengecualikan **per sub-lokasi**.
 - **Sistem (Mode Admin / UAC):** Delivery Optimization, Windows Panther Logs (filter khusus `.log`, `.xml`, `.etl`), Windows Update Download Cache, dan WER — dilengkapi relaunch elevasi **Mode Admin (UAC)**.
 - **Target Kustom & Whitelist:** Tersimpan di `%APPDATA%\RapiDisk\config.json` dengan pemilih folder native Windows.
 - **Sticky Bottom Action Bar:** Mode **Simulasi (Dry-Run)**, default **Recycle Bin** (`SHFileOperationW` + `FOF_ALLOWUNDO`), *graceful skip* file terkunci, serta opsi **Hapus Permanen** dengan modal konfirmasi ganda.
 
-### 3. Analisis Disk Visual & File Preview
-- Scanner paralel multi-thread (*cancelable*), **sparse-aware** (`GetCompressedFileSizeW` — file *sparse* seperti image VM/emulator tampil sesuai ukuran fisik asli di disk), dan anti-junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
-- **Interactive Squarified Treemap** dengan *click drill-down*, breadcrumb navigasi, **Ranked Horizontal Bars**, serta panel **File Terbesar (> 250 MB)**.
-- **File Preview (Foto, Video & Inspector):** Panel pratinjau sisi kanan yang dapat di-resize secara dinamis + **Modal Lightbox** (~84% viewport), navigasi keyboard (`←` / `→` / `Esc`), dekode foto langsung (`image`), thumbnail & metadata durasi/resolusi video bawaan Windows (`IShellItemImageFactory` + `IPropertyStore`), serta tombol buka di aplikasi default, Explorer (`/select`), dan Recycle Bin.
+### 3. Analisis Disk Visual, Tampilan Flat & File Preview
+- **Scanner Cepat & Hemat RAM:** Berbasis Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`, *long path* `\\?\`), *parallel fan-out* kedalaman 2, **sparse-aware** (`GetCompressedFileSizeW` selektif), anti-junction (`FILE_ATTRIBUTE_REPARSE_POINT`), **Pindai Folder Ini** (*in-place subtree rescan*), serta **Cache per-drive** di memori untuk perpindahan antar-drive secara instan.
+- **Interactive Squarified Treemap & Ranked Bars:** Animasi *Zoom-Pop* + *hover glow* halus (0% CPU saat diam), *click drill-down*, breadcrumb navigasi, dan daftar **File Terbesar (> 250 MB)**.
+- **Sub-Tab "Semua File — Flat":** Menampilkan seluruh file di bawah folder aktif beserta semua subfoldernya dalam satu daftar rata tanpa folder — lengkap dengan search bar kustom, filter kategori (*Foto*, *Video*, *Arsip/Installer*, *Lainnya*), pengurutan (*Terbesar*, *Terkecil*, *Nama A–Z*), path relatif subfolder + tooltip path lengkap, dan paginasi bertahap 200 item.
+- **Multi-Seleksi & Aksi Cepat:** Checkbox per baris + `Shift+Klik` rentang, **Pilih Semua / Batal Pilih**, hapus massal ke Recycle Bin di latar belakang, tombol **Salin / Pindah (N)** langsung ke tab **Salin Cepat**, serta tombol **Explorer** native (`SHOpenFolderAndSelectItems`).
+- **File Preview (Foto, Video & Inspector):** Panel pratinjau sisi kanan yang dapat di-resize secara dinamis + **Modal Lightbox** (~84% viewport), **Live Preview** saat navigasi keyboard, dekode foto langsung (`image`), dan thumbnail + metadata durasi/resolusi video bawaan Windows (`IShellItemImageFactory` + `IPropertyStore`).
 
-### 4. Pemeliharaan Windows & Relokasi Cache
+### 4. Salin & Pindah Cepat (*Fast Copy Engine*)
+- **Mesin Transfer Adaptif Pure Rust + Win32:**
+  - **File Besar (`≥ 16 MB`):** *Double-buffered 8 MB streaming pipeline* (pembaca & penulis bekerja simultan) + **pra-alokasi ukuran NTFS** + `FILE_FLAG_SEQUENTIAL_SCAN`.
+  - **Ribuan File Kecil (`< 16 MB`):** Enumerasi cepat `FindFirstFileExW` + **worker pool multi-thread adaptif** (*Auto / 2 / 4 / 8 / 12* thread) dengan buffer reusable per thread.
+  - **Instant Move (`< 5 ms`):** Perpindahan instan otomatis saat mode **Pindah (Move)** pada partisi/drive yang sama.
+- **Input Fleksibel & Kontrol Penuh:** Mendukung **Drag & Drop** dari Windows Explorer, pemilih multi-file native (`GetOpenFileNameW`), kirim langsung dari seleksi **Analisis Disk**, pelestarian timestamp asli (`SetFileTime`), **4 kebijakan konflik** (*Smart Skip*, *Timpa Semua*, *Lewati Ada*, *Ganti Nama*), opsi **Verifikasi Integritas (Checksum)**, **Jeda / Lanjutkan / Batal**, grafik sparkline kecepatan live (`MB/s`) & ETA, serta *graceful skip* dengan tombol **Coba Ulang yang Gagal**.
+
+### 5. Pemeliharaan Windows & Relokasi Cache
 - **WinSxS Cleanup (`DISM`)** hybrid UAC, **Disk Cleanup (`cleanmgr`)**, **Storage Sense**, **Recycle Bin**, dan **Cek Status Compact OS** (`compact /compactos:query`).
 - **Auto-Relokasi Cache Developer (`npm` & `pnpm`)** ke drive paling lega (dengan pratinjau perintah, verifikasi otomatis, dan pembersihan opsional cache lama di `C:`), serta panduan + pintasan untuk **Adobe Media Cache** dan **Google DriveFS**.
 
-### 5. Riwayat & Log Aktivitas
-- Pencatatan otomatis ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi, tombol **Salin Log**, dan pintasan folder konfigurasi.
+### 6. Riwayat & Log Aktivitas
+- Pencatatan permanen ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi (*Dry-Run*, *Recycle Bin*, *Permanen*, *Hapus Analyzer*, *Relokasi*, *Pemeliharaan*, *Salin Cepat*), tombol **Salin Log**, dan pintasan folder konfigurasi.
+
+---
+
+## Pintasan Keyboard
+
+Tekan **`?`** atau **`F1`** kapan saja di dalam aplikasi (atau klik tombol **`?`** di footer Sidebar) untuk membuka panduan pintasan. Seluruh pintasan otomatis nonaktif saat mengetik di kotak input teks.
+
+| Konteks | Tombol | Aksi |
+|---|---|---|
+| **Global** | `Ctrl + 1..6` | Berpindah antar 6 tab (*Dasbor*, *Pembersih*, *Analisis Disk*, *Salin Cepat*, *Pemeliharaan*, *Riwayat*) |
+| **Global** | `F5` | Pindai ulang kontekstual (*Pindai Folder Ini* / *Pindai Drive* / *Pindai Semua*) |
+| **Global** | `?` atau `F1` | Buka / tutup Modal Panduan Pintasan Keyboard |
+| **Analisis Disk** | `↑` / `↓`, `Home` / `End` | Geser kursor fokus baris + *auto-scroll* + **Live Preview** (saat panel Preview terbuka) |
+| **Analisis Disk** | `Shift + ↑/↓` | Seleksi rentang cepat (melewati item terlindungi) |
+| **Analisis Disk** | `Space` / `Ctrl + A` | Centang baris fokus / Pilih semua baris aman |
+| **Analisis Disk** | `Enter` / `Backspace` | Masuk folder atau buka Preview & Lightbox / Naik satu level folder |
+| **Analisis Disk** | `Delete` → `Enter` | Buka Modal Konfirmasi Recycle Bin → konfirmasi cepat (`Esc` untuk batal) |
+| **Preview / Modal** | `←` / `→` / `Esc` | File prev/next saat Preview aktif / Tutup modal, Lightbox, Preview, atau bersihkan pilihan |
 
 ---
 
 ## Guardrail Keamanan
 - **Hardcoded Deny-List:** Menolak keras penghapusan root drive (`C:\`–`Z:\`), `C:\Windows` (kecuali isi sub-target terkurasi eksplisit), `System32`, `SysWOW64`, `WinSxS`, `Program Files`, `Users`, root profil pengguna, dan folder data pribadi (`Documents`, `Pictures`, `Videos`, `Desktop`, `Music`, `Downloads`, `OneDrive`).
 - **Whitelist Pengguna:** Path yang didaftarkan di Whitelist selalu dilindungi di seluruh fitur pembersihan dan analisis.
-- **Anti-Junction / Symlink:** Selalu memeriksa `FILE_ATTRIBUTE_REPARSE_POINT` agar tidak pernah melintasi junction atau menghitung ganda.
+- **Anti-Junction & Anti-Rekursi:** Selalu memeriksa `FILE_ATTRIBUTE_REPARSE_POINT` agar tidak melintasi junction/symlink, serta memblokir penyalinan folder ke dalam dirinya sendiri pada fitur **Salin Cepat**.
 
 ---
 
@@ -121,5 +148,5 @@ Hasil installer tersimpan di `installer\dist\RapiDisk-v1.4.0-setup-x64.exe`.
 ---
 
 ## Dokumentasi
-- Riwayat perubahan tiap rilis tersedia di [CHANGELOG.md](CHANGELOG.md).
-- Spesifikasi produk & roadmap lengkap tersedia di [docs/PRD.md](docs/PRD.md).
+- Riwayat perubahan lengkap tiap rilis tersedia di [CHANGELOG.md](CHANGELOG.md).
+- Spesifikasi produk & roadmap tersedia di [docs/PRD.md](docs/PRD.md).
