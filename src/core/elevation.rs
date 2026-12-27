@@ -124,3 +124,96 @@ pub fn browse_folder_dialog(title: &str) -> Option<PathBuf> {
 pub fn browse_folder_dialog(_title: &str) -> Option<PathBuf> {
     None
 }
+
+/// Membuka dialog pemilih multi-file native Windows (`GetOpenFileNameW` via `comdlg32.dll`).
+#[cfg(windows)]
+pub fn browse_files_dialog(title: &str) -> Vec<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OpenFileNameW {
+        lStructSize: u32,
+        hwndOwner: *mut c_void,
+        hInstance: *mut c_void,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: *const c_void,
+        lpTemplateName: *const u16,
+        pvReserved: *mut c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> = "Semua File (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_buf = vec![0u16; 65_536];
+
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    // Parse double-null-terminated buffer:
+    // Jika 1 file -> [full_path, 0, 0]
+    // Jika multi-file -> [dir_path, 0, file1, 0, file2, 0, 0]
+    let mut parts: Vec<OsString> = Vec::new();
+    let mut start = 0usize;
+    while start < file_buf.len() {
+        let rel_end = file_buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(0);
+        if rel_end == 0 {
+            break;
+        }
+        parts.push(OsString::from_wide(&file_buf[start..start + rel_end]));
+        start += rel_end + 1;
+    }
+
+    if parts.len() == 1 {
+        vec![PathBuf::from(&parts[0])]
+    } else if parts.len() > 1 {
+        let dir = PathBuf::from(&parts[0]);
+        parts[1..].iter().map(|name| dir.join(name)).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn browse_files_dialog(_title: &str) -> Vec<PathBuf> {
+    Vec::new()
+}

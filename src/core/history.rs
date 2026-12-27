@@ -15,16 +15,18 @@ pub enum HistoryKind {
     AnalyzerDelete,
     Relocate,
     Maintenance,
+    FastCopy,
 }
 
 impl HistoryKind {
-    pub const ALL: [HistoryKind; 6] = [
+    pub const ALL: [HistoryKind; 7] = [
         HistoryKind::DryRun,
         HistoryKind::CleanRecycleBin,
         HistoryKind::CleanPermanent,
         HistoryKind::AnalyzerDelete,
         HistoryKind::Relocate,
         HistoryKind::Maintenance,
+        HistoryKind::FastCopy,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +37,7 @@ impl HistoryKind {
             HistoryKind::AnalyzerDelete => "Hapus Analyzer",
             HistoryKind::Relocate => "Relokasi",
             HistoryKind::Maintenance => "Pemeliharaan",
+            HistoryKind::FastCopy => "Salin Cepat",
         }
     }
 

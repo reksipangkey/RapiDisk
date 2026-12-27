@@ -2,6 +2,7 @@ pub mod cleaner;
 pub mod config;
 pub mod drives;
 pub mod elevation;
+pub mod fast_copy;
 pub mod format;
 pub mod history;
 pub mod maintenance;

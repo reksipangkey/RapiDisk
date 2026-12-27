@@ -2,6 +2,7 @@ pub mod analyzer_view;
 pub mod cleaner_view;
 pub mod dashboard;
 pub mod dwm;
+pub mod fast_copy_view;
 pub mod history_view;
 pub mod icons;
 pub mod maintenance_view;

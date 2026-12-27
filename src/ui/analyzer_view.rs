@@ -211,6 +211,7 @@ pub enum AnalyzerAction {
     SelectPreviewFile(PathBuf),
     RequestDelete(PendingAnalyzerDelete),
     RequestDeleteBatch(Vec<PendingAnalyzerDelete>),
+    SendToFastCopy(Vec<PathBuf>),
 }
 
 #[derive(Clone)]
@@ -1299,6 +1300,7 @@ enum SelectionToolbarAction {
     None,
     ToggleSelectAll,
     ClearSelection,
+    SendToFastCopy,
     DeleteSelected,
 }
 
@@ -1428,6 +1430,36 @@ fn show_selection_toolbar(
                             act = SelectionToolbarAction::DeleteSelected;
                         }
 
+                        let copy_btn = egui::Button::new(
+                            egui::RichText::new(format!("Salin / Pindah ({selected_count})"))
+                                .font(bold_font(11.5))
+                                .color(if !is_busy { ACCENT_CYAN } else { TEXT_MUTED }),
+                        )
+                        .fill(if !is_busy {
+                            with_alpha(ACCENT_CYAN, 22)
+                        } else {
+                            BG_CARD
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if !is_busy {
+                                with_alpha(ACCENT_CYAN, 110)
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(0.0, 26.0));
+                        let copy_resp = ui
+                            .add_enabled(!is_busy, copy_btn)
+                            .on_hover_text("Kirim item terpilih ke tab Salin Cepat");
+                        if !is_busy && copy_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if copy_resp.clicked() {
+                            act = SelectionToolbarAction::SendToFastCopy;
+                        }
+
                         let clear_btn = egui::Button::new(
                             egui::RichText::new("Batal Pilih")
                                 .size(11.0)
@@ -1554,6 +1586,12 @@ fn show_ranked_children_list(
         SelectionToolbarAction::ClearSelection => {
             selected_paths.clear();
             *last_selected_row = None;
+        }
+        SelectionToolbarAction::SendToFastCopy => {
+            if !selected_items.is_empty() {
+                let paths: Vec<PathBuf> = selected_items.into_iter().map(|i| i.path).collect();
+                action = Some(AnalyzerAction::SendToFastCopy(paths));
+            }
         }
         SelectionToolbarAction::DeleteSelected => {
             if !selected_items.is_empty() {
@@ -2114,6 +2152,12 @@ fn show_all_files_flat_panel(
             selected_paths.clear();
             *last_selected_row = None;
         }
+        SelectionToolbarAction::SendToFastCopy => {
+            if !selected_items.is_empty() {
+                let paths: Vec<PathBuf> = selected_items.into_iter().map(|i| i.path).collect();
+                action = Some(AnalyzerAction::SendToFastCopy(paths));
+            }
+        }
         SelectionToolbarAction::DeleteSelected => {
             if !selected_items.is_empty() {
                 action = Some(AnalyzerAction::RequestDeleteBatch(selected_items));
@@ -2513,6 +2557,12 @@ fn show_large_files_panel(
         SelectionToolbarAction::ClearSelection => {
             selected_paths.clear();
             *last_selected_row = None;
+        }
+        SelectionToolbarAction::SendToFastCopy => {
+            if !selected_items.is_empty() {
+                let paths: Vec<PathBuf> = selected_items.into_iter().map(|i| i.path).collect();
+                action = Some(AnalyzerAction::SendToFastCopy(paths));
+            }
         }
         SelectionToolbarAction::DeleteSelected => {
             if !selected_items.is_empty() {

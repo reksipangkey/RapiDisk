@@ -21,6 +21,7 @@ pub struct SidebarBadges {
     pub cleanable_bytes: u64,
     pub is_busy: bool,
     pub is_analyzing: bool,
+    pub fast_copy_progress: Option<u8>,
     pub history_count: usize,
 }
 
@@ -212,7 +213,7 @@ pub fn show_sidebar(
                                     }
 
                                     ui.label(
-                                        egui::RichText::new("v1.3")
+                                        egui::RichText::new("v1.4")
                                             .size(10.5)
                                             .color(TEXT_MUTED),
                                     );
@@ -251,6 +252,9 @@ fn dynamic_badge(tab: NavTab, badges: &SidebarBadges) -> Option<(String, Color32
                 None
             }
         }
+        NavTab::FastCopy => badges
+            .fast_copy_progress
+            .map(|pct| (format!("{pct}%"), STATUS_EMERALD)),
         NavTab::Maintenance => None,
         NavTab::History => {
             if badges.history_count > 0 {

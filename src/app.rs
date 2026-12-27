@@ -5,6 +5,9 @@ use crate::core::cleaner::{
 use crate::core::config::{config_dir, load_config, save_config, RapiDiskConfig};
 use crate::core::drives::{list_drives, DriveHealth, DriveInfo};
 use crate::core::elevation;
+use crate::core::fast_copy::{
+    execute_fast_copy, FastCopyConfig, FastCopyProgress, FastCopyReport,
+};
 use crate::core::format::{
     format_bytes, format_count, open_in_explorer, open_recycle_bin, open_select_in_explorer,
     open_with_default_app,
@@ -33,6 +36,7 @@ use crate::ui::cleaner_view::{
 };
 use crate::ui::dashboard::{DashboardAction, DashboardAnimState};
 use crate::ui::dwm::apply_dark_titlebar;
+use crate::ui::fast_copy_view::{FastCopyAction, FastCopyUiState};
 use crate::ui::history_view::{HistoryAction, HistoryUiState};
 use crate::ui::icons::IconKind;
 use crate::ui::maintenance_view::{MaintenanceAction, MaintenanceUiState};
@@ -56,15 +60,17 @@ pub enum NavTab {
     Dashboard,
     Cleaner,
     Analyzer,
+    FastCopy,
     Maintenance,
     History,
 }
 
 impl NavTab {
-    pub const ALL: [NavTab; 5] = [
+    pub const ALL: [NavTab; 6] = [
         NavTab::Dashboard,
         NavTab::Cleaner,
         NavTab::Analyzer,
+        NavTab::FastCopy,
         NavTab::Maintenance,
         NavTab::History,
     ];
@@ -74,6 +80,7 @@ impl NavTab {
             NavTab::Dashboard => "Dasbor",
             NavTab::Cleaner => "Pembersih",
             NavTab::Analyzer => "Analisis Disk",
+            NavTab::FastCopy => "Salin Cepat",
             NavTab::Maintenance => "Pemeliharaan",
             NavTab::History => "Riwayat & Log",
         }
@@ -84,6 +91,7 @@ impl NavTab {
             NavTab::Dashboard => "Dasbor Drive",
             NavTab::Cleaner => "Pembersih Terkurasi",
             NavTab::Analyzer => "Analisis Disk Visual",
+            NavTab::FastCopy => "Salin & Pindah Cepat",
             NavTab::Maintenance => "Pemeliharaan & Relokasi Cache",
             NavTab::History => "Riwayat & Log Aktivitas",
         }
@@ -96,6 +104,9 @@ impl NavTab {
                 "Bersihkan target Aman, Browser/Kreatif, Sistem (Admin), dan Target Kustom."
             }
             NavTab::Analyzer => "Peta treemap interaktif, pratinjau media, dan daftar file terbesar.",
+            NavTab::FastCopy => {
+                "Transfer file besar (pipeline 8 MB + pra-alokasi NTFS) & ribuan file paralel."
+            }
             NavTab::Maintenance => {
                 "Pemeliharaan Windows (DISM, cleanmgr, Compact OS) & relokasi cache ke drive lega."
             }
@@ -108,6 +119,7 @@ impl NavTab {
             NavTab::Dashboard => IconKind::Dashboard,
             NavTab::Cleaner => IconKind::Cleaner,
             NavTab::Analyzer => IconKind::Analyzer,
+            NavTab::FastCopy => IconKind::FastCopy,
             NavTab::Maintenance => IconKind::Maintenance,
             NavTab::History => IconKind::History,
         }
@@ -151,6 +163,9 @@ enum BgEvent {
     RelocateFinished {
         outcome: Result<RelocateResult, String>,
     },
+    FastCopyFinished {
+        outcome: Result<FastCopyReport, String>,
+    },
 }
 
 pub struct RapiDiskApp {
@@ -168,6 +183,7 @@ pub struct RapiDiskApp {
     active_report: Option<CleanReport>,
     analyzer: AnalyzerState,
     preview: PreviewUiState,
+    fast_copy: FastCopyUiState,
     maintenance: MaintenanceUiState,
     history_store: HistoryStore,
     history_ui: HistoryUiState,
@@ -230,6 +246,7 @@ impl RapiDiskApp {
             active_report: None,
             analyzer,
             preview: PreviewUiState::default(),
+            fast_copy: FastCopyUiState::default(),
             maintenance,
             history_store,
             history_ui: HistoryUiState::default(),
@@ -1140,6 +1157,210 @@ impl RapiDiskApp {
                         }
                     }
                 }
+                BgEvent::FastCopyFinished { outcome } => {
+                    self.fast_copy.is_running = false;
+                    self.fast_copy.active_progress = None;
+                    match outcome {
+                        Ok(report) => {
+                            let op_lbl = report.operation.label();
+                            let title = if report.was_cancelled {
+                                format!("{op_lbl} Cepat Dibatalkan")
+                            } else {
+                                format!("{op_lbl} Cepat ({} file)", format_count(report.files_copied))
+                            };
+                            let summary = format!(
+                                "{} • {:.1} MB/s dalam {:.2} dtk • {} skip • {} gagal",
+                                format_bytes(report.bytes_copied),
+                                report.avg_mb_per_sec,
+                                report.elapsed_secs,
+                                format_count(report.files_skipped),
+                                report.failures.len()
+                            );
+                            let mut details: Vec<String> = vec![format!(
+                                "Tujuan: {}",
+                                report.dest_dir.display()
+                            )];
+                            for fail in report.failures.iter().take(6) {
+                                details.push(format!(
+                                    "Gagal: {} — {}",
+                                    fail.source_path.display(),
+                                    fail.reason
+                                ));
+                            }
+                            self.record_history(
+                                HistoryKind::FastCopy,
+                                title,
+                                summary.clone(),
+                                report.bytes_copied,
+                                report.files_copied,
+                                report.failures.len() as u64,
+                                details,
+                            );
+
+                            if report.was_cancelled {
+                                self.toasts.warning(
+                                    format!("{op_lbl} Dibatalkan"),
+                                    Some(summary),
+                                );
+                            } else if !report.failures.is_empty() {
+                                self.toasts.warning(
+                                    format!("{op_lbl} Selesai dengan Kendala"),
+                                    Some(format!(
+                                        "{} selesai • {} file gagal (klik 'Coba Ulang').",
+                                        format_bytes(report.bytes_copied),
+                                        report.failures.len()
+                                    )),
+                                );
+                            } else if report.instant_moved > 0 && report.bytes_copied == 0 {
+                                self.toasts.success(
+                                    "Instant Move Selesai",
+                                    Some(format!(
+                                        "{} item dipindahkan instan dalam {:.2} dtk.",
+                                        report.instant_moved, report.elapsed_secs
+                                    )),
+                                );
+                            } else {
+                                self.toasts.success(
+                                    format!("{op_lbl} Cepat Selesai"),
+                                    Some(format!(
+                                        "{} ({:.1} MB/s) dalam {:.2} dtk.",
+                                        format_bytes(report.bytes_copied),
+                                        report.avg_mb_per_sec,
+                                        report.elapsed_secs
+                                    )),
+                                );
+                            }
+                            self.fast_copy.last_report = Some(report);
+                            self.start_background_scan(ctx, false);
+                        }
+                        Err(err) => {
+                            self.toasts.error("Salin Cepat Gagal", Some(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_fast_copy(&mut self, ctx: &egui::Context, sources_override: Option<Vec<PathBuf>>) {
+        if self.fast_copy.is_running {
+            return;
+        }
+        let sources: Vec<PathBuf> = sources_override.unwrap_or_else(|| {
+            self.fast_copy
+                .sources
+                .iter()
+                .map(|s| s.path.clone())
+                .collect()
+        });
+        if sources.is_empty() {
+            self.toasts.warning(
+                "Belum Ada Sumber",
+                Some("Tambahkan minimal satu file atau folder sumber terlebih dahulu.".to_owned()),
+            );
+            return;
+        }
+        let dest_trimmed = self.fast_copy.dest_input.trim();
+        if dest_trimmed.is_empty() {
+            self.toasts.warning(
+                "Folder Tujuan Kosong",
+                Some("Pilih atau ketik folder tujuan terlebih dahulu.".to_owned()),
+            );
+            return;
+        }
+
+        let config = FastCopyConfig {
+            sources,
+            dest_dir: PathBuf::from(dest_trimmed),
+            operation: self.fast_copy.operation,
+            conflict_policy: self.fast_copy.conflict_policy,
+            thread_mode: self.fast_copy.thread_mode,
+            verify_checksum: self.fast_copy.verify_checksum,
+            preserve_timestamps: true,
+        };
+        let progress = FastCopyProgress::new();
+        self.fast_copy.is_running = true;
+        self.fast_copy.active_progress = Some(progress.clone());
+        self.fast_copy.reset_telemetry_for_start();
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = execute_fast_copy(&config, &progress);
+            let _ = tx.send(BgEvent::FastCopyFinished { outcome });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn handle_fast_copy_action(&mut self, ctx: &egui::Context, action: FastCopyAction) {
+        match action {
+            FastCopyAction::None => {}
+            FastCopyAction::BrowseAddFiles => {
+                let files = elevation::browse_files_dialog("Pilih File untuk Disalin Cepat");
+                if !files.is_empty() {
+                    let added = self.fast_copy.add_sources(files);
+                    if added > 0 {
+                        self.toasts.info(
+                            "File Ditambahkan",
+                            Some(format!("{added} file masuk ke antrean Salin Cepat.")),
+                        );
+                    }
+                }
+            }
+            FastCopyAction::BrowseAddFolder => {
+                if let Some(dir) =
+                    elevation::browse_folder_dialog("Pilih Folder Sumber untuk Salin Cepat")
+                {
+                    let added = self.fast_copy.add_sources(vec![dir]);
+                    if added > 0 {
+                        self.toasts.info(
+                            "Folder Ditambahkan",
+                            Some("Folder masuk ke antrean Salin Cepat.".to_owned()),
+                        );
+                    }
+                }
+            }
+            FastCopyAction::BrowseDestFolder => {
+                if let Some(dir) =
+                    elevation::browse_folder_dialog("Pilih Folder Tujuan Salin Cepat")
+                {
+                    self.fast_copy.dest_input = dir.display().to_string();
+                }
+            }
+            FastCopyAction::StartTransfer => {
+                self.start_fast_copy(ctx, None);
+            }
+            FastCopyAction::TogglePause => {
+                if let Some(prog) = &self.fast_copy.active_progress {
+                    let next = !prog.is_paused();
+                    prog.set_paused(next);
+                }
+            }
+            FastCopyAction::CancelTransfer => {
+                if let Some(prog) = &self.fast_copy.active_progress {
+                    prog.cancel();
+                    self.toasts.warning(
+                        "Membatalkan Transfer",
+                        Some("Menghentikan worker dan membersihkan berkas parsial...".to_owned()),
+                    );
+                }
+            }
+            FastCopyAction::RetryFailed => {
+                if let Some(report) = &self.fast_copy.last_report {
+                    let retry_paths: Vec<PathBuf> = report
+                        .failures
+                        .iter()
+                        .map(|f| f.source_path.clone())
+                        .collect();
+                    if !retry_paths.is_empty() {
+                        self.start_fast_copy(ctx, Some(retry_paths));
+                    }
+                }
+            }
+            FastCopyAction::OpenDestFolder(path) => {
+                if let Err(err) = open_in_explorer(&path) {
+                    self.toasts.error("Gagal Membuka Folder Tujuan", Some(err));
+                }
             }
         }
     }
@@ -1291,6 +1512,16 @@ impl RapiDiskApp {
                 if !items.is_empty() {
                     self.analyzer.pending_delete = Some(items);
                 }
+            }
+            AnalyzerAction::SendToFastCopy(paths) => {
+                let added = self.fast_copy.add_sources(paths);
+                self.switch_tab(NavTab::FastCopy);
+                self.toasts.info(
+                    "Dikirim ke Salin Cepat",
+                    Some(format!(
+                        "{added} item ditambahkan ke antrean — pilih folder tujuan lalu mulai."
+                    )),
+                );
             }
         }
     }
@@ -1454,6 +1685,7 @@ impl RapiDiskApp {
             num3,
             num4,
             num5,
+            num6,
             key_a,
             up,
             down,
@@ -1484,6 +1716,7 @@ impl RapiDiskApp {
                 i.key_pressed(egui::Key::Num3),
                 i.key_pressed(egui::Key::Num4),
                 i.key_pressed(egui::Key::Num5),
+                i.key_pressed(egui::Key::Num6),
                 i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
@@ -1520,7 +1753,7 @@ impl RapiDiskApp {
             return;
         }
 
-        // 4. Pintasan Global: Ctrl + 1..5 -> Pindah Tab
+        // 4. Pintasan Global: Ctrl + 1..6 -> Pindah Tab
         if cmd && !shift && !alt {
             if num1 {
                 self.switch_tab(NavTab::Dashboard);
@@ -1532,9 +1765,12 @@ impl RapiDiskApp {
                 self.switch_tab(NavTab::Analyzer);
                 return;
             } else if num4 {
-                self.switch_tab(NavTab::Maintenance);
+                self.switch_tab(NavTab::FastCopy);
                 return;
             } else if num5 {
+                self.switch_tab(NavTab::Maintenance);
+                return;
+            } else if num6 {
                 self.switch_tab(NavTab::History);
                 return;
             }
@@ -1782,6 +2018,7 @@ impl eframe::App for RapiDiskApp {
             cleanable_bytes: self.targets.iter().map(|t| t.size_bytes).sum(),
             is_busy: self.is_scanning || self.is_cleaning,
             is_analyzing: self.analyzer.is_scanning,
+            fast_copy_progress: self.fast_copy.progress_percent(),
             history_count: self.history_store.entries.len(),
         };
 
@@ -1853,6 +2090,30 @@ impl eframe::App for RapiDiskApp {
             None
         };
 
+        // Drag & Drop file/folder dari Windows Explorer saat berada di Tab Salin Cepat
+        let (is_dragging_files, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
+            let dragging = !i.raw.hovered_files.is_empty();
+            let dropped = i
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            (dragging, dropped)
+        });
+        if self.active_tab == NavTab::FastCopy
+            && !self.fast_copy.is_running
+            && !dropped_paths.is_empty()
+        {
+            let added = self.fast_copy.add_sources(dropped_paths);
+            if added > 0 {
+                self.toasts.info(
+                    "Ditambahkan via Drag & Drop",
+                    Some(format!("{added} item masuk ke antrean Salin Cepat.")),
+                );
+            }
+        }
+
         // 3. Panel Konten Utama
         let main_act = show_main_content(
             ctx,
@@ -1862,11 +2123,13 @@ impl eframe::App for RapiDiskApp {
             &self.config,
             &mut self.cleaner_inputs,
             &mut self.analyzer,
+            &mut self.fast_copy,
             &mut self.maintenance,
             &self.history_store,
             &mut self.history_ui,
             &self.dashboard_anim,
             selected_preview_norm.as_deref(),
+            is_dragging_files,
             self.is_admin,
             self.is_scanning,
             self.is_cleaning,
@@ -1897,6 +2160,9 @@ impl eframe::App for RapiDiskApp {
             }
             MainContentAction::Analyzer(an_act) => {
                 self.handle_analyzer_action(ctx, an_act);
+            }
+            MainContentAction::FastCopy(fc_act) => {
+                self.handle_fast_copy_action(ctx, fc_act);
             }
             MainContentAction::Maintenance(m_act) => {
                 self.handle_maintenance_action(ctx, m_act);

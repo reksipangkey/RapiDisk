@@ -130,7 +130,7 @@ pub fn show_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                     ui.add_space(6.0);
                     inset_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        shortcut_row(ui, "Ctrl + 1..5", "Pindah antar 5 tab navigasi");
+                        shortcut_row(ui, "Ctrl + 1..6", "Pindah antar 6 tab navigasi");
                         shortcut_row(
                             ui,
                             "F5",

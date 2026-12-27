@@ -10,6 +10,15 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.4.0] - 2026-12-27
+
+### Ditambahkan
+- **Tab "Salin Cepat" (Fast Copy & Move Engine — `Ctrl+4`):**
+  - Mesin transfer berkecepatan tinggi berbasis Pure Rust + Win32 API: *double-buffered 8 MB pipeline* + pra-alokasi ukuran NTFS + `FILE_FLAG_SEQUENTIAL_SCAN` untuk file besar (`>= 16 MB`), worker pool multi-thread adaptif (*Auto / 2 / 4 / 8 / 12* thread) dengan buffer reusable untuk ribuan file kecil, *Instant Move* (`< 5 ms`) dalam satu partisi, serta pelestarian timestamp asli (`SetFileTime`).
+  - Mendukung *Drag & Drop* file/folder dari Windows Explorer, pemilih multi-file native (`GetOpenFileNameW`), pengiriman langsung item terpilih dari Analisis Disk lewat tombol **Salin / Pindah (N)**, 4 kebijakan konflik (*Smart Skip*, *Timpa Semua*, *Lewati Ada*, *Ganti Nama*), opsi **Verifikasi Integritas (Checksum)**, kontrol **Jeda / Lanjutkan / Batal**, grafik sparkline kecepatan live (`MB/s`) & ETA, *graceful skip* dengan tombol **Coba Ulang yang Gagal**, serta pencatatan ke `Riwayat & Log`.
+
+---
+
 ## [1.3.0] - 2026-12-27
 
 ### Ditambahkan
@@ -79,7 +88,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.0.0...v1.1.0

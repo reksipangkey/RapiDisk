@@ -22,6 +22,7 @@ pub enum IconKind {
     Trash,
     Lock,
     Play,
+    FastCopy,
 }
 
 /// Menggambar ikon vektor tajam langsung via `egui::Painter` (bebas missing glyph di segala DPI).
@@ -291,6 +292,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 pos2(c.x - s * 0.22, c.y - s * 0.30),
             ];
             painter.add(egui::Shape::line(pts, stroke));
+        }
+        IconKind::FastCopy => {
+            // Ikon salin cepat: dua berkas bertumpuk + panah arah kanan
+            let back = Rect::from_min_max(
+                pos2(c.x - s * 0.36, c.y - s * 0.34),
+                pos2(c.x + s * 0.08, c.y + s * 0.14),
+            );
+            painter.rect_stroke(back, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let front = Rect::from_min_max(
+                pos2(c.x - s * 0.12, c.y - s * 0.10),
+                pos2(c.x + s * 0.36, c.y + s * 0.36),
+            );
+            painter.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            // Panah cepat kecil di dalam kartu depan
+            let ay = front.center().y;
+            painter.line_segment(
+                [pos2(front.left() + s * 0.10, ay), pos2(front.right() - s * 0.10, ay)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(front.right() - s * 0.19, ay - s * 0.09),
+                    pos2(front.right() - s * 0.09, ay),
+                    pos2(front.right() - s * 0.19, ay + s * 0.09),
+                ],
+                stroke,
+            ));
         }
     }
 }
