@@ -12,6 +12,7 @@ pub enum SidebarAction {
     None,
     RequestAdminMode,
     RescanAll,
+    OpenShortcutsHelp,
 }
 
 pub struct SidebarBadges {
@@ -190,8 +191,28 @@ pub fn show_sidebar(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let help_btn = egui::Button::new(
+                                        egui::RichText::new("?")
+                                            .font(bold_font(10.5))
+                                            .color(ACCENT_CYAN),
+                                    )
+                                    .fill(with_alpha(ACCENT_CYAN, 20))
+                                    .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 85)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(20.0, 20.0));
+                                    let help_resp = ui
+                                        .add(help_btn)
+                                        .on_hover_text("Panduan Pintasan Keyboard (? atau F1)");
+                                    if help_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if help_resp.clicked() {
+                                        action = SidebarAction::OpenShortcutsHelp;
+                                    }
+
                                     ui.label(
-                                        egui::RichText::new("v1.1")
+                                        egui::RichText::new("v1.2")
                                             .size(10.5)
                                             .color(TEXT_MUTED),
                                     );

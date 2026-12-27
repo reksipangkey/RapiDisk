@@ -6,6 +6,7 @@ pub mod history_view;
 pub mod icons;
 pub mod maintenance_view;
 pub mod preview_panel;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
 pub mod toast;

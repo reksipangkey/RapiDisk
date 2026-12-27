@@ -171,6 +171,49 @@ impl DiskNode {
         false
     }
 
+    /// Mengumpulkan seluruh file (tanpa folder) secara rekursif dari node ini ke bawah,
+    /// lengkap dengan path relatif subfolder (`rel_dir`) terhadap node aktif.
+    pub fn collect_all_files_flat(&self) -> Vec<FlatFileEntry> {
+        let mut out = Vec::with_capacity(self.file_count.min(100_000) as usize);
+        self.collect_all_files_flat_inner("", &mut out);
+        out
+    }
+
+    fn collect_all_files_flat_inner(&self, rel_prefix: &str, out: &mut Vec<FlatFileEntry>) {
+        if !self.is_dir {
+            out.push(FlatFileEntry {
+                name: self.name.clone(),
+                norm_path: normalize_windows_path(&self.path),
+                path: self.path.clone(),
+                rel_dir: rel_prefix.to_owned(),
+                size_on_disk: self.size_on_disk,
+                logical_size: self.logical_size,
+                is_sparse: self.is_sparse,
+            });
+            return;
+        }
+        for child in &self.children {
+            if child.is_dir {
+                let next_rel = if rel_prefix.is_empty() {
+                    format!("{}\\", child.name)
+                } else {
+                    format!("{rel_prefix}{}\\", child.name)
+                };
+                child.collect_all_files_flat_inner(&next_rel, out);
+            } else {
+                out.push(FlatFileEntry {
+                    name: child.name.clone(),
+                    norm_path: normalize_windows_path(&child.path),
+                    path: child.path.clone(),
+                    rel_dir: rel_prefix.to_owned(),
+                    size_on_disk: child.size_on_disk,
+                    logical_size: child.logical_size,
+                    is_sparse: child.is_sparse,
+                });
+            }
+        }
+    }
+
     fn recompute_totals(&mut self) {
         if !self.is_dir {
             return;
@@ -196,6 +239,18 @@ impl DiskNode {
 pub struct LargeFileEntry {
     pub name: String,
     pub path: PathBuf,
+    pub size_on_disk: u64,
+    pub logical_size: u64,
+    pub is_sparse: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatFileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub norm_path: String,
+    /// Path relatif subfolder terhadap folder aktif (kosong bila langsung di folder aktif).
+    pub rel_dir: String,
     pub size_on_disk: u64,
     pub logical_size: u64,
     pub is_sparse: bool,
@@ -954,6 +1009,31 @@ mod tests {
         let updated_large = full.root.collect_large_files(16_384, MAX_LARGE_FILES);
         assert_eq!(updated_large.len(), 2);
         assert_eq!(updated_large[0].name, "new_giant.bin");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_collect_all_files_flat_preserves_relative_subfolders() {
+        let root = make_temp_scan_dir("flat");
+        let nested = root.join("renders").join("scene-02");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("top.txt"), vec![1u8; 512]).unwrap();
+        fs::write(root.join("renders").join("mid.mp4"), vec![2u8; 4096]).unwrap();
+        fs::write(nested.join("clip.mov"), vec![3u8; 8192]).unwrap();
+
+        let scan = scan_directory_parallel(root.clone(), ScanProgress::new(), 16_384).unwrap();
+        let flat = scan.root.collect_all_files_flat();
+        assert_eq!(flat.len(), 3);
+
+        let top = flat.iter().find(|f| f.name == "top.txt").unwrap();
+        assert_eq!(top.rel_dir, "");
+
+        let mid = flat.iter().find(|f| f.name == "mid.mp4").unwrap();
+        assert_eq!(mid.rel_dir, r"renders\");
+
+        let deep = flat.iter().find(|f| f.name == "clip.mov").unwrap();
+        assert_eq!(deep.rel_dir, r"renders\scene-02\");
 
         let _ = fs::remove_dir_all(&root);
     }

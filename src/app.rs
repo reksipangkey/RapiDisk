@@ -24,7 +24,8 @@ use crate::core::scanner::{
     LARGE_FILE_THRESHOLD_BYTES, MAX_LARGE_FILES,
 };
 use crate::ui::analyzer_view::{
-    show_analyzer_delete_modal, AnalyzerAction, AnalyzerState, PendingAnalyzerDelete,
+    show_analyzer_delete_modal, AnalyzerAction, AnalyzerState, AnalyzerSubView,
+    PendingAnalyzerDelete,
 };
 use crate::ui::cleaner_view::{
     show_clean_report_modal, show_cleaner_sticky_bar, show_permanent_confirm_modal, CleanerAction,
@@ -37,6 +38,9 @@ use crate::ui::icons::IconKind;
 use crate::ui::maintenance_view::{MaintenanceAction, MaintenanceUiState};
 use crate::ui::preview_panel::{
     show_preview_inspector_panel, show_preview_lightbox_modal, PreviewAction, PreviewUiState,
+};
+use crate::ui::shortcuts::{
+    move_focus_row, resolve_analyzer_delete_targets, show_shortcuts_modal,
 };
 use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarBadges};
 use crate::ui::theme::{apply_theme, setup_fonts};
@@ -167,6 +171,7 @@ pub struct RapiDiskApp {
     history_store: HistoryStore,
     history_ui: HistoryUiState,
     dashboard_anim: DashboardAnimState,
+    shortcuts_modal_open: bool,
     toasts: ToastManager,
     brand_icon: Option<egui::TextureHandle>,
     bg_tx: Sender<BgEvent>,
@@ -228,6 +233,7 @@ impl RapiDiskApp {
             history_store,
             history_ui: HistoryUiState::default(),
             dashboard_anim: DashboardAnimState::new(),
+            shortcuts_modal_open: false,
             toasts: ToastManager::default(),
             brand_icon,
             bg_tx,
@@ -370,6 +376,7 @@ impl RapiDiskApp {
         self.analyzer.active_progress = Some(progress.clone());
         self.analyzer.nav_indices.clear();
         self.analyzer.clear_selection();
+        self.analyzer.invalidate_flat_cache();
         self.preview.close();
 
         let tx = self.bg_tx.clone();
@@ -450,6 +457,7 @@ impl RapiDiskApp {
             };
             self.analyzer.result = Some(cached.result);
             self.analyzer.nav_indices = cached.nav_indices;
+            self.analyzer.invalidate_flat_cache();
             self.analyzer.anim.restart();
             self.preview.close();
             self.toasts.info(
@@ -572,7 +580,13 @@ impl RapiDiskApp {
             .unwrap_or(0);
         let len = list.len() as isize;
         let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
-        self.open_file_preview(ctx, list[next_idx].clone());
+        let next_path = list[next_idx].clone();
+        let next_norm = normalize_windows_path(&next_path);
+        if let Some(row_idx) = self.analyzer.find_visible_row_by_norm(&next_norm) {
+            self.analyzer.focused_row = Some(row_idx);
+            self.analyzer.scroll_to_focused = true;
+        }
+        self.open_file_preview(ctx, next_path);
     }
 
     fn handle_preview_action(&mut self, ctx: &egui::Context, action: PreviewAction) {
@@ -692,6 +706,7 @@ impl RapiDiskApp {
                 self.analyzer.selected_paths.remove(norm);
             }
             self.analyzer.last_selected_row = None;
+            self.analyzer.invalidate_flat_cache();
 
             // Sinkronkan juga cache agar tidak menyimpan file yang sudah dihapus
             self.analyzer.store_current_in_cache();
@@ -909,6 +924,7 @@ impl RapiDiskApp {
                                 let secs = res.elapsed_secs;
                                 self.analyzer.result = Some(res);
                                 self.analyzer.nav_indices.clear();
+                                self.analyzer.invalidate_flat_cache();
                                 self.analyzer.anim.restart();
                                 self.analyzer.store_current_in_cache();
 
@@ -960,11 +976,13 @@ impl RapiDiskApp {
                                             self.analyzer.nav_indices = new_idx;
                                         }
                                     }
+                                    self.analyzer.invalidate_flat_cache();
                                     self.analyzer.anim.restart();
                                     self.analyzer.store_current_in_cache();
                                 } else {
                                     self.analyzer.result = Some(res);
                                     self.analyzer.nav_indices.clear();
+                                    self.analyzer.invalidate_flat_cache();
                                     self.analyzer.anim.restart();
                                     self.analyzer.store_current_in_cache();
                                 }
@@ -1324,6 +1342,336 @@ impl RapiDiskApp {
             }
         }
     }
+    fn switch_tab(&mut self, target: NavTab) {
+        if self.active_tab == target {
+            return;
+        }
+        self.active_tab = target;
+        if target == NavTab::Dashboard {
+            self.dashboard_anim.restart();
+        } else if target == NavTab::Analyzer {
+            self.analyzer.anim.restart();
+        }
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        let (
+            esc,
+            f1,
+            f5,
+            question,
+            cmd,
+            shift,
+            alt,
+            num1,
+            num2,
+            num3,
+            num4,
+            num5,
+            key_a,
+            up,
+            down,
+            left,
+            right,
+            home,
+            end,
+            space,
+            enter,
+            backspace,
+            delete,
+        ) = ctx.input(|i| {
+            let m = i.modifiers;
+            let q = i.key_pressed(egui::Key::Questionmark)
+                || i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?"));
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::F1),
+                i.key_pressed(egui::Key::F5),
+                q,
+                m.command,
+                m.shift,
+                m.alt,
+                i.key_pressed(egui::Key::Num1),
+                i.key_pressed(egui::Key::Num2),
+                i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num4),
+                i.key_pressed(egui::Key::Num5),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::End),
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Delete),
+            )
+        });
+
+        // 1. Jika Modal Panduan Pintasan terbuka -> hanya Esc / F1 / ? untuk menutup
+        if self.shortcuts_modal_open {
+            if esc || f1 || question {
+                self.shortcuts_modal_open = false;
+            }
+            return;
+        }
+
+        // 2. Jika ada modal konfirmasi atau laporan aktif -> serahkan Esc/Enter ke modal tsb.
+        if self.confirm_permanent_open
+            || self.analyzer.pending_delete.is_some()
+            || self.active_report.is_some()
+        {
+            return;
+        }
+
+        // 3. Pintasan Global: ? / F1 -> Buka Modal Panduan Pintasan
+        if f1 || (question && !cmd && !alt) {
+            self.shortcuts_modal_open = true;
+            return;
+        }
+
+        // 4. Pintasan Global: Ctrl + 1..5 -> Pindah Tab
+        if cmd && !shift && !alt {
+            if num1 {
+                self.switch_tab(NavTab::Dashboard);
+                return;
+            } else if num2 {
+                self.switch_tab(NavTab::Cleaner);
+                return;
+            } else if num3 {
+                self.switch_tab(NavTab::Analyzer);
+                return;
+            } else if num4 {
+                self.switch_tab(NavTab::Maintenance);
+                return;
+            } else if num5 {
+                self.switch_tab(NavTab::History);
+                return;
+            }
+        }
+
+        // 5. Pintasan Global: F5 -> Pindai Ulang Kontekstual
+        if f5 && !cmd && !alt {
+            if self.active_tab == NavTab::Analyzer {
+                if !self.analyzer.is_busy() {
+                    if let Some((curr_dir, root_dir, in_sub)) =
+                        self.analyzer.current_folder_and_root()
+                    {
+                        if in_sub {
+                            self.start_analyzer_subtree_rescan(ctx, curr_dir);
+                        } else {
+                            self.start_analyzer_scan(ctx, root_dir);
+                        }
+                    } else if !self.analyzer.path_input.trim().is_empty() {
+                        let p = PathBuf::from(self.analyzer.path_input.trim());
+                        self.start_analyzer_scan(ctx, p);
+                    }
+                }
+            } else {
+                self.start_background_scan(ctx, true);
+            }
+            return;
+        }
+
+        // 6. Pintasan khusus Tab Analisis Disk
+        if self.active_tab != NavTab::Analyzer {
+            return;
+        }
+        if self.analyzer.sub_view == AnalyzerSubView::AllFilesFlat {
+            self.analyzer.ensure_flat_cache();
+        }
+
+        // 6a. Jika Lightbox terbuka -> hanya Esc, Left, Right
+        if self.preview.lightbox_open {
+            if esc {
+                self.preview.lightbox_open = false;
+            } else if left {
+                self.navigate_preview(ctx, -1);
+            } else if right {
+                self.navigate_preview(ctx, 1);
+            }
+            return;
+        }
+
+        // 6b. Backspace -> Naik 1 level folder
+        if backspace && !cmd && !alt {
+            if !self.analyzer.is_busy() && self.analyzer.go_up_level() {
+                self.preview.close();
+            }
+            return;
+        }
+
+        // 6c. Ctrl + A -> Pilih Semua / Batal Pilih Semua
+        if cmd && !shift && !alt && key_a {
+            let wl = self.config.whitelist_paths();
+            self.analyzer.toggle_select_all_visible(&wl);
+            return;
+        }
+
+        // 6d. Navigasi baris: Up / Down / Home / End (+ Shift rentang & Live Preview)
+        if (up || down || home || end) && !cmd && !alt {
+            let total = self.analyzer.visible_row_count();
+            let next_idx = if home {
+                (total > 0).then_some(0)
+            } else if end {
+                (total > 0).then_some(total - 1)
+            } else if down {
+                move_focus_row(self.analyzer.focused_row, 1, total)
+            } else {
+                move_focus_row(self.analyzer.focused_row, -1, total)
+            };
+
+            if let Some(new_idx) = next_idx {
+                if shift && (up || down) {
+                    let anchor = self
+                        .analyzer
+                        .last_selected_row
+                        .or(self.analyzer.focused_row)
+                        .unwrap_or(new_idx);
+                    let wl = self.config.whitelist_paths();
+                    self.analyzer
+                        .apply_shift_range_selection(anchor, new_idx, &wl);
+                }
+                self.analyzer.focused_row = Some(new_idx);
+                self.analyzer.scroll_to_focused = true;
+
+                // Live Preview: bila panel Preview terbuka & baris baru adalah file, ikuti otomatis
+                if self.preview.is_open {
+                    if let Some(entry) = self.analyzer.visible_row_entry(new_idx) {
+                        if !entry.is_dir {
+                            let is_same = self
+                                .preview
+                                .selected_path
+                                .as_ref()
+                                .map(|p| normalize_windows_path(p) == entry.norm_path)
+                                .unwrap_or(false);
+                            if !is_same {
+                                self.open_file_preview(ctx, entry.path);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 6e. Space -> Centang / batal centang baris yang difokuskan
+        if space && !cmd && !alt {
+            if !self.analyzer.is_busy() {
+                if let Some(idx) = self.analyzer.focused_row {
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                        i.consume_key(egui::Modifiers::SHIFT, egui::Key::Space);
+                    });
+                    let wl = self.config.whitelist_paths();
+                    if let Err(reason) = self.analyzer.toggle_row_selection(idx, &wl, shift) {
+                        self.toasts.warning("Item Dilindungi", Some(reason));
+                    }
+                }
+            }
+            return;
+        }
+
+        // 6f. Enter -> Drill-down folder atau buka Preview / Lightbox pada file
+        if enter && !cmd && !alt {
+            if let Some(idx) = self.analyzer.focused_row {
+                if let Some(entry) = self.analyzer.visible_row_entry(idx) {
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    });
+                    if entry.is_dir {
+                        if !self.analyzer.is_busy() && self.analyzer.drill_into_row(idx) {
+                            self.preview.close();
+                        }
+                    } else {
+                        let already_previewed = self.preview.is_open
+                            && self
+                                .preview
+                                .selected_path
+                                .as_ref()
+                                .map(|p| normalize_windows_path(p) == entry.norm_path)
+                                .unwrap_or(false);
+                        if already_previewed {
+                            self.preview.lightbox_open = true;
+                        } else {
+                            self.open_file_preview(ctx, entry.path);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 6g. Delete -> Buka Modal Konfirmasi Recycle Bin (multi-seleksi -> fokus -> preview)
+        if delete && !cmd && !alt {
+            if !self.analyzer.is_busy() {
+                let wl = self.config.whitelist_paths();
+                let selected_items = self.analyzer.selected_visible_items(&wl);
+                let focused_item = self
+                    .analyzer
+                    .focused_row
+                    .and_then(|idx| self.analyzer.visible_row_entry(idx))
+                    .map(|e| e.to_pending_delete());
+                let preview_item = if self.preview.is_open {
+                    self.preview.selected_path.as_ref().and_then(|p| {
+                        let norm = normalize_windows_path(p);
+                        self.analyzer
+                            .find_visible_row_by_norm(&norm)
+                            .and_then(|idx| self.analyzer.visible_row_entry(idx))
+                            .map(|e| e.to_pending_delete())
+                    })
+                } else {
+                    None
+                };
+                match resolve_analyzer_delete_targets(selected_items, focused_item, preview_item, &wl) {
+                    Ok(targets) if !targets.is_empty() => {
+                        self.analyzer.pending_delete = Some(targets);
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        self.toasts.warning("Item Dilindungi", Some(reason));
+                    }
+                }
+            }
+            return;
+        }
+
+        // 6h. Left / Right -> Navigasi file pratinjau sebelumnya / berikutnya
+        if (left || right) && !cmd && !alt && self.preview.is_open {
+            self.navigate_preview(ctx, if left { -1 } else { 1 });
+            return;
+        }
+
+        // 6i. Esc -> Bertingkat: Tutup Preview -> Bersihkan Seleksi -> Lepas Fokus
+        if esc {
+            if self.preview.is_open {
+                self.preview.close();
+            } else if !self.analyzer.selected_paths.is_empty() {
+                self.analyzer.selected_paths.clear();
+                self.analyzer.last_selected_row = None;
+            } else if self.analyzer.focused_row.is_some() {
+                self.analyzer.focused_row = None;
+            }
+        }
+    }
 }
 
 impl eframe::App for RapiDiskApp {
@@ -1378,35 +1726,13 @@ impl eframe::App for RapiDiskApp {
             SidebarAction::RescanAll => {
                 self.start_background_scan(ctx, true);
             }
-        }
-
-        // Pintasan keyboard untuk Panel Preview, Lightbox, & Bersihkan Seleksi di Tab Analisis Disk
-        if self.active_tab == NavTab::Analyzer && !ctx.wants_keyboard_input() {
-            if self.preview.is_open {
-                let (esc, left, right) = ctx.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::Escape),
-                        i.key_pressed(egui::Key::ArrowLeft),
-                        i.key_pressed(egui::Key::ArrowRight),
-                    )
-                });
-                if esc {
-                    if self.preview.lightbox_open {
-                        self.preview.lightbox_open = false;
-                    } else {
-                        self.preview.close();
-                    }
-                } else if left {
-                    self.navigate_preview(ctx, -1);
-                } else if right {
-                    self.navigate_preview(ctx, 1);
-                }
-            } else if !self.analyzer.selected_paths.is_empty()
-                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            {
-                self.analyzer.clear_selection();
+            SidebarAction::OpenShortcutsHelp => {
+                self.shortcuts_modal_open = !self.shortcuts_modal_open;
             }
         }
+
+        // Pintasan keyboard global & Analisis Disk (dengan prioritas modal dan guard TextEdit)
+        self.handle_keyboard_shortcuts(ctx);
 
         // 2. Sticky Bottom Action Bar (khusus Tab Pembersih)
         if self.active_tab == NavTab::Cleaner {
@@ -1525,6 +1851,9 @@ impl eframe::App for RapiDiskApp {
             let lb_act = show_preview_lightbox_modal(ctx, &mut self.preview, preview_pos);
             self.handle_preview_action(ctx, lb_act);
         }
+
+        // 6c. Modal Panduan Pintasan Keyboard (? / F1)
+        show_shortcuts_modal(ctx, &mut self.shortcuts_modal_open);
 
         // 7. Floating Toast Notifications
         self.toasts.show(ctx);

@@ -69,7 +69,7 @@ pub fn show_main_content(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (pill_label, pill_color) = match active_tab {
-                        NavTab::Dashboard => ("RapiDisk v1.1", STATUS_EMERALD),
+                        NavTab::Dashboard => ("RapiDisk v1.2", STATUS_EMERALD),
                         NavTab::Cleaner => ("4 Grup Terkurasi", STATUS_EMERALD),
                         NavTab::Analyzer => ("Treemap & Preview", STATUS_EMERALD),
                         NavTab::Maintenance => ("DISM & Relokasi", ACCENT_CYAN),

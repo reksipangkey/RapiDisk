@@ -107,16 +107,16 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (&lt; 5 MB) tanpa Node.js, W
 
 ### Perintah
 ```powershell
-# Jalankan seluruh unit test (35 tests)
+# Jalankan seluruh unit test (40 tests)
 cargo test
 
 # Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5 MB)
 cargo build --release
 
 # (Opsional) Build Installer Windows (.exe) menggunakan Inno Setup 6
-iscc /DMyAppVersion=1.1.0 installer\rapidisk.iss
+iscc /DMyAppVersion=1.2.0 installer\rapidisk.iss
 ```
-Hasil installer tersimpan di `installer\dist\RapiDisk-v1.1.0-setup-x64.exe`.
+Hasil installer tersimpan di `installer\dist\RapiDisk-v1.2.0-setup-x64.exe`.
 
 ---
 

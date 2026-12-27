@@ -774,6 +774,10 @@ pub fn show_permanent_confirm_modal(
     let mut confirmed_execute = false;
     let mut should_close = false;
 
+    if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        should_close = true;
+    }
+
     egui::Window::new("rapidisk_permanent_confirm_modal")
         .title_bar(false)
         .collapsible(false)
@@ -928,6 +932,14 @@ pub fn show_clean_report_modal(ctx: &egui::Context, report_slot: &mut Option<Cle
     let is_recycle = report.mode == CleanMode::RecycleBin;
     let mut close_clicked = false;
     let mut open_rb_clicked = false;
+
+    if !ctx.wants_keyboard_input()
+        && ctx.input(|i| {
+            i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)
+        })
+    {
+        close_clicked = true;
+    }
 
     egui::Window::new("rapidisk_clean_report_modal")
         .title_bar(false)

@@ -2,7 +2,7 @@ use crate::core::drives::DriveInfo;
 use crate::core::format::{format_bytes, format_count};
 use crate::core::preview::{classify_extension, PreviewCategory};
 use crate::core::safety::{check_delete_safety, normalize_windows_path, SafetyDecision};
-use crate::core::scanner::{DiskNode, LargeFileEntry, ScanProgress, ScanResult};
+use crate::core::scanner::{DiskNode, FlatFileEntry, LargeFileEntry, ScanProgress, ScanResult};
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, card_frame, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CANVAS, BG_CARD,
@@ -11,18 +11,171 @@ use crate::ui::theme::{
 };
 use crate::ui::treemap::{show_squarified_treemap, TreemapAnimState, TreemapClick};
 use eframe::egui::{
-    self, vec2, Align, Color32, CornerRadius, Margin, Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align, Color32, CornerRadius, Margin, Sense, Stroke, StrokeKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_RANKED_ROWS: usize = 100;
+const FLAT_PAGE_SIZE: usize = 200;
 const MAX_CACHED_DRIVES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalyzerSubView {
     RankedChildren,
+    AllFilesFlat,
     LargeFiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatCategoryFilter {
+    All,
+    Image,
+    Video,
+    ArchiveInstaller,
+    Other,
+}
+
+impl FlatCategoryFilter {
+    pub const ALL: [FlatCategoryFilter; 5] = [
+        FlatCategoryFilter::All,
+        FlatCategoryFilter::Image,
+        FlatCategoryFilter::Video,
+        FlatCategoryFilter::ArchiveInstaller,
+        FlatCategoryFilter::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FlatCategoryFilter::All => "Semua",
+            FlatCategoryFilter::Image => "Foto",
+            FlatCategoryFilter::Video => "Video",
+            FlatCategoryFilter::ArchiveInstaller => "Arsip/Installer",
+            FlatCategoryFilter::Other => "Lainnya",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatSortOrder {
+    SizeDesc,
+    SizeAsc,
+    NameAsc,
+}
+
+impl FlatSortOrder {
+    pub const ALL: [FlatSortOrder; 3] = [
+        FlatSortOrder::SizeDesc,
+        FlatSortOrder::SizeAsc,
+        FlatSortOrder::NameAsc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FlatSortOrder::SizeDesc => "Terbesar",
+            FlatSortOrder::SizeAsc => "Terkecil",
+            FlatSortOrder::NameAsc => "Nama A–Z",
+        }
+    }
+}
+
+pub struct FlatViewState {
+    pub search_query: String,
+    pub category: FlatCategoryFilter,
+    pub sort: FlatSortOrder,
+    pub display_limit: usize,
+    pub cached_entries: Vec<FlatFileEntry>,
+    pub total_files_in_scope: usize,
+    pub matched_bytes: u64,
+    pub dirty: bool,
+}
+
+impl Default for FlatViewState {
+    fn default() -> Self {
+        Self {
+            search_query: String::new(),
+            category: FlatCategoryFilter::All,
+            sort: FlatSortOrder::SizeDesc,
+            display_limit: FLAT_PAGE_SIZE,
+            cached_entries: Vec::new(),
+            total_files_in_scope: 0,
+            matched_bytes: 0,
+            dirty: true,
+        }
+    }
+}
+
+fn classify_flat_category(path: &Path) -> FlatCategoryFilter {
+    match classify_extension(path) {
+        PreviewCategory::Image => FlatCategoryFilter::Image,
+        PreviewCategory::Video => FlatCategoryFilter::Video,
+        _ => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "iso" | "img" | "exe"
+                | "msi" | "msix" | "cab" => FlatCategoryFilter::ArchiveInstaller,
+                _ => FlatCategoryFilter::Other,
+            }
+        }
+    }
+}
+
+pub fn rebuild_flat_cache(scope_node: &DiskNode, flat: &mut FlatViewState) {
+    let all_files = scope_node.collect_all_files_flat();
+    flat.total_files_in_scope = all_files.len();
+
+    let query_lower = flat.search_query.trim().to_ascii_lowercase();
+    let mut filtered: Vec<FlatFileEntry> = all_files
+        .into_iter()
+        .filter(|entry| {
+            if flat.category != FlatCategoryFilter::All
+                && classify_flat_category(&entry.path) != flat.category
+            {
+                return false;
+            }
+            if !query_lower.is_empty() {
+                let name_match = entry.name.to_ascii_lowercase().contains(&query_lower);
+                let rel_match = entry.rel_dir.to_ascii_lowercase().contains(&query_lower);
+                if !name_match && !rel_match {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    match flat.sort {
+        FlatSortOrder::SizeDesc => {
+            filtered.sort_by(|a, b| {
+                b.size_on_disk
+                    .cmp(&a.size_on_disk)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+        }
+        FlatSortOrder::SizeAsc => {
+            filtered.sort_by(|a, b| {
+                a.size_on_disk
+                    .cmp(&b.size_on_disk)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+        }
+        FlatSortOrder::NameAsc => {
+            filtered.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| b.size_on_disk.cmp(&a.size_on_disk))
+            });
+        }
+    }
+
+    flat.matched_bytes = filtered.iter().map(|f| f.size_on_disk).sum();
+    flat.cached_entries = filtered;
+    flat.dirty = false;
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +206,26 @@ pub struct CachedDriveScan {
     pub nav_indices: Vec<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct VisibleRowEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_on_disk: u64,
+    pub is_dir: bool,
+    pub norm_path: String,
+}
+
+impl VisibleRowEntry {
+    pub fn to_pending_delete(&self) -> PendingAnalyzerDelete {
+        PendingAnalyzerDelete {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            size_on_disk: self.size_on_disk,
+            is_dir: self.is_dir,
+        }
+    }
+}
+
 pub struct AnalyzerState {
     pub path_input: String,
     pub is_scanning: bool,
@@ -65,11 +238,16 @@ pub struct AnalyzerState {
     /// Cache hasil scan per root drive/folder selama sesi aktif (maks 6 entri).
     pub scan_cache: HashMap<String, CachedDriveScan>,
     pub sub_view: AnalyzerSubView,
+    pub flat: FlatViewState,
     pub anim: TreemapAnimState,
     /// Path ternormalisasi item yang sedang dicentang pada Ranked Bars / File Terbesar.
     pub selected_paths: HashSet<String>,
-    /// Indeks baris terakhir yang diklik checkbox-nya (untuk seleksi rentang Shift+Klik).
+    /// Indeks baris terakhir yang diklik checkbox-nya (untuk seleksi rentang Shift+Klik / Shift+Panah).
     pub last_selected_row: Option<usize>,
+    /// Indeks baris yang sedang difokuskan kursor keyboard pada tampilan aktif.
+    pub focused_row: Option<usize>,
+    /// Flag sekali pakai untuk menggulir otomatis ke `focused_row` saat digerakkan keyboard.
+    pub scroll_to_focused: bool,
     pub pending_delete: Option<Vec<PendingAnalyzerDelete>>,
 }
 
@@ -85,23 +263,270 @@ impl Default for AnalyzerState {
             nav_indices: Vec::new(),
             scan_cache: HashMap::new(),
             sub_view: AnalyzerSubView::RankedChildren,
+            flat: FlatViewState::default(),
             anim: TreemapAnimState::new(),
             selected_paths: HashSet::new(),
             last_selected_row: None,
+            focused_row: None,
+            scroll_to_focused: false,
             pending_delete: None,
         }
     }
 }
 
 impl AnalyzerState {
-    /// Menghapus seluruh pilihan aktif (dipanggil saat berpindah folder, drive, atau sub-tab).
+    /// Menghapus seluruh pilihan aktif dan kursor fokus (saat pindah folder, drive, atau sub-tab).
     pub fn clear_selection(&mut self) {
         self.selected_paths.clear();
         self.last_selected_row = None;
+        self.focused_row = None;
+        self.scroll_to_focused = false;
+    }
+
+    /// Menandai cache tampilan "Semua File (Flat)" agar dibangun ulang saat dibutuhkan.
+    pub fn invalidate_flat_cache(&mut self) {
+        self.flat.dirty = true;
+    }
+
+    /// Membangun ulang cache "Semua File (Flat)" apabila sedang dirty dan hasil scan tersedia.
+    pub fn ensure_flat_cache(&mut self) {
+        if !self.flat.dirty {
+            return;
+        }
+        let Some(res) = &self.result else {
+            self.flat.cached_entries.clear();
+            self.flat.total_files_in_scope = 0;
+            self.flat.matched_bytes = 0;
+            self.flat.dirty = false;
+            return;
+        };
+        let node = res.root.resolve_path_indices(&self.nav_indices);
+        rebuild_flat_cache(node, &mut self.flat);
     }
 
     pub fn is_busy(&self) -> bool {
         self.is_scanning || self.is_deleting
+    }
+
+    /// Jumlah baris yang tampil pada sub-tampilan aktif.
+    pub fn visible_row_count(&self) -> usize {
+        let Some(res) = &self.result else {
+            return 0;
+        };
+        match self.sub_view {
+            AnalyzerSubView::RankedChildren => {
+                let node = res.root.resolve_path_indices(&self.nav_indices);
+                node.children.len().min(MAX_RANKED_ROWS)
+            }
+            AnalyzerSubView::AllFilesFlat => {
+                self.flat.cached_entries.len().min(self.flat.display_limit)
+            }
+            AnalyzerSubView::LargeFiles => res.large_files.len(),
+        }
+    }
+
+    /// Mengambil metadata baris ke-`idx` pada sub-tampilan aktif.
+    pub fn visible_row_entry(&self, idx: usize) -> Option<VisibleRowEntry> {
+        let res = self.result.as_ref()?;
+        match self.sub_view {
+            AnalyzerSubView::RankedChildren => {
+                if idx >= MAX_RANKED_ROWS {
+                    return None;
+                }
+                let node = res.root.resolve_path_indices(&self.nav_indices);
+                let child = node.children.get(idx)?;
+                Some(VisibleRowEntry {
+                    name: child.name.clone(),
+                    path: child.path.clone(),
+                    size_on_disk: child.size_on_disk,
+                    is_dir: child.is_dir,
+                    norm_path: normalize_windows_path(&child.path),
+                })
+            }
+            AnalyzerSubView::AllFilesFlat => {
+                if idx >= self.flat.display_limit {
+                    return None;
+                }
+                let file = self.flat.cached_entries.get(idx)?;
+                Some(VisibleRowEntry {
+                    name: file.name.clone(),
+                    path: file.path.clone(),
+                    size_on_disk: file.size_on_disk,
+                    is_dir: false,
+                    norm_path: file.norm_path.clone(),
+                })
+            }
+            AnalyzerSubView::LargeFiles => {
+                let file = res.large_files.get(idx)?;
+                Some(VisibleRowEntry {
+                    name: file.name.clone(),
+                    path: file.path.clone(),
+                    size_on_disk: file.size_on_disk,
+                    is_dir: false,
+                    norm_path: normalize_windows_path(&file.path),
+                })
+            }
+        }
+    }
+
+    /// Mencari indeks baris yang cocok dengan path ternormalisasi pada sub-tampilan aktif.
+    pub fn find_visible_row_by_norm(&self, norm: &str) -> Option<usize> {
+        let count = self.visible_row_count();
+        for idx in 0..count {
+            if let Some(entry) = self.visible_row_entry(idx) {
+                if entry.norm_path == norm {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Mengembalikan daftar pasangan `(row_idx, norm_path)` yang lolos guardrail penghapusan.
+    pub fn selectable_visible_rows(&self, whitelist: &[PathBuf]) -> Vec<(usize, String)> {
+        let count = self.visible_row_count();
+        let mut out = Vec::new();
+        for idx in 0..count {
+            if let Some(entry) = self.visible_row_entry(idx) {
+                if check_delete_safety(&entry.path, whitelist).is_allowed() {
+                    out.push((idx, entry.norm_path));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mengembalikan daftar item yang sedang dicentang pada tampilan aktif (hanya yang lolos guardrail).
+    pub fn selected_visible_items(&self, whitelist: &[PathBuf]) -> Vec<PendingAnalyzerDelete> {
+        let count = self.visible_row_count();
+        let mut out = Vec::new();
+        for idx in 0..count {
+            if let Some(entry) = self.visible_row_entry(idx) {
+                if self.selected_paths.contains(&entry.norm_path)
+                    && check_delete_safety(&entry.path, whitelist).is_allowed()
+                {
+                    out.push(entry.to_pending_delete());
+                }
+            }
+        }
+        out
+    }
+
+    /// Toggle Pilih Semua / Batal Pilih Semua untuk seluruh baris aman di tampilan aktif (`Ctrl+A`).
+    pub fn toggle_select_all_visible(&mut self, whitelist: &[PathBuf]) {
+        let selectable = self.selectable_visible_rows(whitelist);
+        if selectable.is_empty() {
+            return;
+        }
+        let all_selected = selectable
+            .iter()
+            .all(|(_, norm)| self.selected_paths.contains(norm));
+        if all_selected {
+            for (_, norm) in &selectable {
+                self.selected_paths.remove(norm);
+            }
+            self.last_selected_row = None;
+        } else {
+            for (_, norm) in &selectable {
+                self.selected_paths.insert(norm.clone());
+            }
+        }
+    }
+
+    /// Toggle centang pada baris ke-`idx` via keyboard (`Space`), menghormati guardrail & Shift rentang.
+    pub fn toggle_row_selection(
+        &mut self,
+        idx: usize,
+        whitelist: &[PathBuf],
+        shift_held: bool,
+    ) -> Result<bool, String> {
+        let Some(entry) = self.visible_row_entry(idx) else {
+            return Ok(false);
+        };
+        match check_delete_safety(&entry.path, whitelist) {
+            SafetyDecision::Allowed => {}
+            SafetyDecision::DeniedProtected(r) | SafetyDecision::DeniedWhitelist(r) => {
+                return Err(r);
+            }
+            SafetyDecision::SkippedReparsePoint => {
+                return Err("Reparse point / junction dilindungi.".to_owned());
+            }
+        }
+        let new_checked = !self.selected_paths.contains(&entry.norm_path);
+        let selectable = self.selectable_visible_rows(whitelist);
+        apply_selection_toggle(
+            &mut self.selected_paths,
+            &mut self.last_selected_row,
+            &selectable,
+            idx,
+            &entry.norm_path,
+            new_checked,
+            shift_held,
+        );
+        Ok(new_checked)
+    }
+
+    /// Menerapkan seleksi rentang saat pengguna menekan `Shift+↑` / `Shift+↓`.
+    pub fn apply_shift_range_selection(
+        &mut self,
+        anchor: usize,
+        target: usize,
+        whitelist: &[PathBuf],
+    ) {
+        let selectable = self.selectable_visible_rows(whitelist);
+        let lo = anchor.min(target);
+        let hi = anchor.max(target);
+        for (row_idx, norm_path) in selectable {
+            if row_idx >= lo && row_idx <= hi {
+                self.selected_paths.insert(norm_path);
+            }
+        }
+        if self.last_selected_row.is_none() {
+            self.last_selected_row = Some(anchor);
+        }
+    }
+
+    /// Naik 1 level folder (`Backspace`). Mengembalikan `true` jika berhasil naik level.
+    pub fn go_up_level(&mut self) -> bool {
+        if self.nav_indices.is_empty() {
+            return false;
+        }
+        self.nav_indices.pop();
+        self.clear_selection();
+        self.flat.display_limit = FLAT_PAGE_SIZE;
+        self.invalidate_flat_cache();
+        self.anim.restart();
+        true
+    }
+
+    /// Drill-down masuk ke folder pada baris `idx` (`Enter` pada folder di Ranked Bars).
+    pub fn drill_into_row(&mut self, idx: usize) -> bool {
+        if self.sub_view != AnalyzerSubView::RankedChildren {
+            return false;
+        }
+        let Some(entry) = self.visible_row_entry(idx) else {
+            return false;
+        };
+        if !entry.is_dir {
+            return false;
+        }
+        self.nav_indices.push(idx);
+        self.clear_selection();
+        self.flat.display_limit = FLAT_PAGE_SIZE;
+        self.invalidate_flat_cache();
+        self.anim.restart();
+        true
+    }
+
+    /// Mengembalikan `(folder_saat_ini, root_scan, apakah_di_subfolder)` untuk pintasan `F5`.
+    pub fn current_folder_and_root(&self) -> Option<(PathBuf, PathBuf, bool)> {
+        let res = self.result.as_ref()?;
+        let curr = res.root.resolve_path_indices(&self.nav_indices);
+        Some((
+            curr.path.clone(),
+            res.root.path.clone(),
+            !self.nav_indices.is_empty(),
+        ))
     }
     /// Daftar berurutan path file yang dapat dinavigasi (← / →) sesuai sub-tampilan aktif.
     pub fn current_previewable_files(&self) -> Vec<PathBuf> {
@@ -118,6 +543,13 @@ impl AnalyzerState {
                     .map(|c| c.path.clone())
                     .collect()
             }
+            AnalyzerSubView::AllFilesFlat => self
+                .flat
+                .cached_entries
+                .iter()
+                .take(self.flat.display_limit)
+                .map(|f| f.path.clone())
+                .collect(),
             AnalyzerSubView::LargeFiles => res.large_files.iter().map(|f| f.path.clone()).collect(),
         }
     }
@@ -633,7 +1065,7 @@ pub fn show_analyzer_view(
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Tip: Klik folder untuk drill-down • Klik file foto/video untuk pratinjau",
+                        "↑/↓ Navigasi • Space Pilih • Enter Buka • Backspace Naik • Del Hapus • ? Pintasan",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -644,15 +1076,19 @@ pub fn show_analyzer_view(
 
     ui.add_space(14.0);
 
-    // 4. Kartu Bawah: Ranked Horizontal Bars & Panel File Terbesar (> 250 MB)
+    // 4. Kartu Bawah: Ranked Horizontal Bars, Semua File (Flat), & File Terbesar (> 250 MB)
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
 
         // Header Switch Tab Sub-panel
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let children_label = format!(
                 "Ranked Bars — Isi Folder ({})",
                 format_count(current_node.children.len() as u64)
+            );
+            let flat_label = format!(
+                "Semua File — Flat ({})",
+                format_count(current_node.file_count)
             );
             let large_label = format!(
                 "File Terbesar > 250 MB ({})",
@@ -669,6 +1105,24 @@ pub fn show_analyzer_view(
                     state.sub_view = AnalyzerSubView::RankedChildren;
                     state.selected_paths.clear();
                     state.last_selected_row = None;
+                    state.focused_row = None;
+                    state.scroll_to_focused = false;
+                    state.anim.restart();
+                }
+            }
+            if subview_tab_btn(
+                ui,
+                &flat_label,
+                state.sub_view == AnalyzerSubView::AllFilesFlat,
+                STATUS_EMERALD,
+            ) {
+                if state.sub_view != AnalyzerSubView::AllFilesFlat {
+                    state.sub_view = AnalyzerSubView::AllFilesFlat;
+                    state.selected_paths.clear();
+                    state.last_selected_row = None;
+                    state.focused_row = None;
+                    state.scroll_to_focused = false;
+                    state.flat.dirty = true;
                     state.anim.restart();
                 }
             }
@@ -682,6 +1136,8 @@ pub fn show_analyzer_view(
                     state.sub_view = AnalyzerSubView::LargeFiles;
                     state.selected_paths.clear();
                     state.last_selected_row = None;
+                    state.focused_row = None;
+                    state.scroll_to_focused = false;
                     state.anim.restart();
                 }
             }
@@ -711,6 +1167,8 @@ pub fn show_analyzer_view(
                     &state.anim,
                     &mut state.selected_paths,
                     &mut state.last_selected_row,
+                    &mut state.focused_row,
+                    &mut state.scroll_to_focused,
                     is_busy,
                 ) {
                     if let Some(a) = act {
@@ -719,6 +1177,26 @@ pub fn show_analyzer_view(
                     if let Some(idx) = drill {
                         drill_into_idx = Some(idx);
                     }
+                }
+            }
+            AnalyzerSubView::AllFilesFlat => {
+                if state.flat.dirty {
+                    rebuild_flat_cache(current_node, &mut state.flat);
+                }
+                if let Some(a) = show_all_files_flat_panel(
+                    ui,
+                    current_node,
+                    &mut state.flat,
+                    whitelist,
+                    selected_preview_norm,
+                    &state.anim,
+                    &mut state.selected_paths,
+                    &mut state.last_selected_row,
+                    &mut state.focused_row,
+                    &mut state.scroll_to_focused,
+                    is_busy,
+                ) {
+                    action = a;
                 }
             }
             AnalyzerSubView::LargeFiles => {
@@ -730,6 +1208,8 @@ pub fn show_analyzer_view(
                     &state.anim,
                     &mut state.selected_paths,
                     &mut state.last_selected_row,
+                    &mut state.focused_row,
+                    &mut state.scroll_to_focused,
                     is_busy,
                 ) {
                     action = a;
@@ -742,10 +1222,14 @@ pub fn show_analyzer_view(
     if let Some(depth) = jump_to_depth {
         state.nav_indices.truncate(depth);
         state.clear_selection();
+        state.flat.display_limit = FLAT_PAGE_SIZE;
+        state.invalidate_flat_cache();
         state.anim.restart();
     } else if let Some(idx) = drill_into_idx {
         state.nav_indices.push(idx);
         state.clear_selection();
+        state.flat.display_limit = FLAT_PAGE_SIZE;
+        state.invalidate_flat_cache();
         state.anim.restart();
     }
 
@@ -928,6 +1412,8 @@ fn show_ranked_children_list(
     anim: &TreemapAnimState,
     selected_paths: &mut HashSet<String>,
     last_selected_row: &mut Option<usize>,
+    focused_row: &mut Option<usize>,
+    scroll_to_focused: &mut bool,
     is_busy: bool,
 ) -> Option<(Option<AnalyzerAction>, Option<usize>)> {
     if parent.children.is_empty() {
@@ -1036,22 +1522,25 @@ fn show_ranked_children_list(
                 .map(|sel| norm == sel)
                 .unwrap_or(false);
         let is_checked = can_delete && selected_paths.contains(norm);
+        let is_focused = *focused_row == Some(idx);
         let media_cat = if child.is_dir {
             None
         } else {
             Some(classify_extension(&child.path))
         };
 
-        let (row_fill, row_stroke) = match (is_previewed, is_checked) {
-            (true, true) => (with_alpha(ACCENT_CYAN, 20), with_alpha(STATUS_AMBER, 145)),
-            (true, false) => (with_alpha(ACCENT_CYAN, 18), with_alpha(ACCENT_CYAN, 130)),
-            (false, true) => (with_alpha(STATUS_AMBER, 16), with_alpha(STATUS_AMBER, 115)),
-            (false, false) => (BG_INSET, BORDER_SUBTLE),
+        let (row_fill, row_stroke) = match (is_previewed, is_checked, is_focused) {
+            (true, true, _) => (with_alpha(ACCENT_CYAN, 20), with_alpha(STATUS_AMBER, 165)),
+            (true, false, _) => (with_alpha(ACCENT_CYAN, 18), with_alpha(ACCENT_CYAN, 155)),
+            (false, true, true) => (with_alpha(STATUS_AMBER, 20), with_alpha(ACCENT_CYAN, 175)),
+            (false, true, false) => (with_alpha(STATUS_AMBER, 16), with_alpha(STATUS_AMBER, 115)),
+            (false, false, true) => (with_alpha(ACCENT_CYAN, 11), with_alpha(ACCENT_CYAN, 140)),
+            (false, false, false) => (BG_INSET, BORDER_SUBTLE),
         };
 
-        egui::Frame::new()
+        let row_frame = egui::Frame::new()
             .fill(row_fill)
-            .stroke(Stroke::new(1.0_f32, row_stroke))
+            .stroke(Stroke::new(if is_focused { 1.3_f32 } else { 1.0_f32 }, row_stroke))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -1070,6 +1559,7 @@ fn show_ranked_children_list(
                     }
                     if cb_resp.changed() {
                         let shift_held = ui.input(|i| i.modifiers.shift);
+                        *focused_row = Some(idx);
                         apply_selection_toggle(
                             selected_paths,
                             last_selected_row,
@@ -1118,6 +1608,7 @@ fn show_ranked_children_list(
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if name_resp.clicked() {
+                                *focused_row = Some(idx);
                                 if child.is_dir {
                                     drill = Some(idx);
                                 } else {
@@ -1256,6 +1747,19 @@ fn show_ranked_children_list(
                     });
                 });
             });
+        if is_focused {
+            let r = row_frame.response.rect;
+            let bar = egui::Rect::from_min_max(
+                pos2(r.left() + 1.5, r.top() + 7.0),
+                pos2(r.left() + 4.5, r.bottom() - 7.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+            if *scroll_to_focused {
+                row_frame.response.scroll_to_me(Some(Align::Center));
+                *scroll_to_focused = false;
+            }
+        }
         ui.add_space(6.0);
     }
 
@@ -1278,6 +1782,590 @@ fn show_ranked_children_list(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn show_all_files_flat_panel(
+    ui: &mut egui::Ui,
+    scope_node: &DiskNode,
+    flat: &mut FlatViewState,
+    whitelist: &[PathBuf],
+    selected_preview_norm: Option<&str>,
+    anim: &TreemapAnimState,
+    selected_paths: &mut HashSet<String>,
+    last_selected_row: &mut Option<usize>,
+    focused_row: &mut Option<usize>,
+    scroll_to_focused: &mut bool,
+    is_busy: bool,
+) -> Option<AnalyzerAction> {
+    let mut filter_changed = false;
+
+    // 1. Baris Pencarian & Pilihan Urutan (layout right-to-left agar lebar search bar selalu presisi tanpa tabrakan)
+    inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let row_h = 30.0;
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), row_h),
+            egui::Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+
+                // Kontrol urutan di sisi kanan (diukur lebih dulu agar tidak pernah menabrak kotak cari)
+                for &ord in FlatSortOrder::ALL.iter().rev() {
+                    if flat_filter_pill(ui, ord.label(), flat.sort == ord, ACCENT_CYAN, 28.0)
+                        && flat.sort != ord
+                    {
+                        flat.sort = ord;
+                        filter_changed = true;
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Urut:")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+
+                // Sisa lebar menjadi kotak pencarian kustom dengan ikon kaca pembesar & tombol × inline
+                let search_w = ui.available_width().max(150.0);
+                let inner_w = (search_w - 22.0).max(100.0);
+                let search_id = ui.make_persistent_id("flat_search_input");
+                let is_focused = ui.memory(|m| m.has_focus(search_id));
+                let has_query = !flat.search_query.is_empty();
+
+                ui.allocate_ui_with_layout(
+                    vec2(search_w, row_h),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(
+                                if is_focused { 1.3_f32 } else { 1.0_f32 },
+                                if is_focused {
+                                    ACCENT_CYAN
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.set_min_height(20.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+
+                                    // Ikon kaca pembesar vektor tajam
+                                    let (ic_rect, ic_resp) =
+                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                                    let ic_color = if is_focused { ACCENT_CYAN } else { TEXT_MUTED };
+                                    let ring_center =
+                                        pos2(ic_rect.left() + 5.8, ic_rect.top() + 5.8);
+                                    ui.painter().circle_stroke(
+                                        ring_center,
+                                        4.3,
+                                        Stroke::new(1.5_f32, ic_color),
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(ring_center.x + 3.1, ring_center.y + 3.1),
+                                            pos2(ic_rect.right() - 1.2, ic_rect.bottom() - 1.2),
+                                        ],
+                                        Stroke::new(1.6_f32, ic_color),
+                                    );
+                                    if ic_resp.clicked() {
+                                        ui.memory_mut(|m| m.request_focus(search_id));
+                                    }
+
+                                    let extra_reserve = if has_query { 34.0 } else { 10.0 };
+                                    let input_w = (inner_w - 21.0 - extra_reserve).max(60.0);
+                                    let edit_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut flat.search_query)
+                                            .id(search_id)
+                                            .frame(false)
+                                            .font(egui::FontId::proportional(12.0))
+                                            .desired_width(input_w)
+                                            .hint_text(
+                                                "Cari nama file, ekstensi (.mp4, .zip), atau subfolder...",
+                                            ),
+                                    );
+                                    if edit_resp.changed() {
+                                        filter_changed = true;
+                                    }
+
+                                    if has_query {
+                                        let clear_btn = egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .font(bold_font(12.5))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .fill(BG_INSET)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(18.0, 18.0));
+                                        let r = ui
+                                            .add(clear_btn)
+                                            .on_hover_text("Bersihkan pencarian");
+                                        if r.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if r.clicked() {
+                                            flat.search_query.clear();
+                                            filter_changed = true;
+                                        }
+                                    }
+                                });
+                            });
+                    },
+                );
+            },
+        );
+
+        ui.add_space(8.0);
+
+        // Baris 2: Filter Kategori + Statistik hasil cocok
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for &cat in &FlatCategoryFilter::ALL {
+                let accent = match cat {
+                    FlatCategoryFilter::All => STATUS_EMERALD,
+                    FlatCategoryFilter::Image => ACCENT_CYAN,
+                    FlatCategoryFilter::Video => STATUS_AMBER,
+                    FlatCategoryFilter::ArchiveInstaller => STATUS_ROSE,
+                    FlatCategoryFilter::Other => TEXT_SECONDARY,
+                };
+                if flat_filter_pill(ui, cat.label(), flat.category == cat, accent, 25.0)
+                    && flat.category != cat
+                {
+                    flat.category = cat;
+                    filter_changed = true;
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let stats_text = if flat.cached_entries.len() == flat.total_files_in_scope {
+                    format!(
+                        "{} file • {}",
+                        format_count(flat.cached_entries.len() as u64),
+                        format_bytes(flat.matched_bytes)
+                    )
+                } else {
+                    format!(
+                        "{} dari {} file cocok • {}",
+                        format_count(flat.cached_entries.len() as u64),
+                        format_count(flat.total_files_in_scope as u64),
+                        format_bytes(flat.matched_bytes)
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(stats_text)
+                        .font(mono_font(11.0))
+                        .color(TEXT_SECONDARY),
+                );
+            });
+        });
+    });
+
+    if filter_changed {
+        flat.display_limit = FLAT_PAGE_SIZE;
+        *focused_row = None;
+        *last_selected_row = None;
+        rebuild_flat_cache(scope_node, flat);
+    }
+
+    ui.add_space(8.0);
+
+    if flat.cached_entries.is_empty() {
+        let msg = if flat.total_files_in_scope == 0 {
+            "Tidak ada file di dalam folder ini maupun subfoldernya."
+        } else {
+            "Tidak ada file yang cocok dengan pencarian atau filter kategori saat ini."
+        };
+        ui.label(egui::RichText::new(msg).size(12.5).color(TEXT_MUTED));
+        return None;
+    }
+
+    let visible_len = flat.cached_entries.len().min(flat.display_limit);
+    let visible_files = &flat.cached_entries[..visible_len];
+
+    if anim.is_animating(visible_len) {
+        ui.ctx().request_repaint();
+    }
+
+    // Evaluasi keamanan & seleksi pada baris yang sedang ditampilkan
+    let mut row_meta: Vec<(bool, Option<String>)> = Vec::with_capacity(visible_len);
+    let mut selectable_rows: Vec<(usize, String)> = Vec::new();
+    let mut selected_items: Vec<PendingAnalyzerDelete> = Vec::new();
+    let mut selected_bytes: u64 = 0;
+
+    for (row_idx, file) in visible_files.iter().enumerate() {
+        let safety = check_delete_safety(&file.path, whitelist);
+        let can_delete = safety.is_allowed();
+        let deny_reason = match safety {
+            SafetyDecision::Allowed => None,
+            SafetyDecision::DeniedProtected(r) | SafetyDecision::DeniedWhitelist(r) => Some(r),
+            SafetyDecision::SkippedReparsePoint => {
+                Some("Reparse point / junction dilindungi.".to_owned())
+            }
+        };
+        if can_delete {
+            selectable_rows.push((row_idx, file.norm_path.clone()));
+            if selected_paths.contains(&file.norm_path) {
+                selected_bytes = selected_bytes.saturating_add(file.size_on_disk);
+                selected_items.push(PendingAnalyzerDelete {
+                    name: file.name.clone(),
+                    path: file.path.clone(),
+                    size_on_disk: file.size_on_disk,
+                    is_dir: false,
+                });
+            }
+        }
+        row_meta.push((can_delete, deny_reason));
+    }
+
+    let all_selected = !selectable_rows.is_empty()
+        && selectable_rows
+            .iter()
+            .all(|(_, norm)| selected_paths.contains(norm));
+
+    let mut action = None;
+
+    match show_selection_toolbar(
+        ui,
+        selectable_rows.len(),
+        selected_items.len(),
+        selected_bytes,
+        all_selected,
+        is_busy,
+    ) {
+        SelectionToolbarAction::None => {}
+        SelectionToolbarAction::ToggleSelectAll => {
+            if all_selected {
+                for (_, norm) in &selectable_rows {
+                    selected_paths.remove(norm);
+                }
+                *last_selected_row = None;
+            } else {
+                for (_, norm) in &selectable_rows {
+                    selected_paths.insert(norm.clone());
+                }
+            }
+        }
+        SelectionToolbarAction::ClearSelection => {
+            selected_paths.clear();
+            *last_selected_row = None;
+        }
+        SelectionToolbarAction::DeleteSelected => {
+            if !selected_items.is_empty() {
+                action = Some(AnalyzerAction::RequestDeleteBatch(selected_items));
+            }
+        }
+    }
+
+    let max_size = visible_files
+        .iter()
+        .map(|f| f.size_on_disk)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    for (row_idx, file) in visible_files.iter().enumerate() {
+        let ratio = (file.size_on_disk as f64 / max_size as f64).clamp(0.0, 1.0) as f32;
+        let (can_delete, deny_reason) = &row_meta[row_idx];
+        let can_delete = *can_delete;
+
+        let is_previewed = selected_preview_norm
+            .map(|sel| file.norm_path == sel)
+            .unwrap_or(false);
+        let is_checked = can_delete && selected_paths.contains(&file.norm_path);
+        let is_focused = *focused_row == Some(row_idx);
+        let media_cat = classify_extension(&file.path);
+
+        let (row_fill, row_stroke) = match (is_previewed, is_checked, is_focused) {
+            (true, true, _) => (with_alpha(ACCENT_CYAN, 20), with_alpha(STATUS_AMBER, 165)),
+            (true, false, _) => (with_alpha(ACCENT_CYAN, 18), with_alpha(ACCENT_CYAN, 155)),
+            (false, true, true) => (with_alpha(STATUS_AMBER, 20), with_alpha(ACCENT_CYAN, 175)),
+            (false, true, false) => (with_alpha(STATUS_AMBER, 16), with_alpha(STATUS_AMBER, 115)),
+            (false, false, true) => (with_alpha(ACCENT_CYAN, 11), with_alpha(ACCENT_CYAN, 140)),
+            (false, false, false) => (BG_INSET, BORDER_SUBTLE),
+        };
+
+        let row_frame = egui::Frame::new()
+            .fill(row_fill)
+            .stroke(Stroke::new(
+                if is_focused { 1.3_f32 } else { 1.0_f32 },
+                row_stroke,
+            ))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // Checkbox seleksi
+                    let mut checked_val = is_checked;
+                    let mut cb_resp = ui.add_enabled(
+                        can_delete && !is_busy,
+                        egui::Checkbox::without_text(&mut checked_val),
+                    );
+                    if let Some(reason) = deny_reason.as_deref() {
+                        cb_resp = cb_resp.on_disabled_hover_text(reason);
+                    } else if !is_busy && cb_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if cb_resp.changed() {
+                        let shift_held = ui.input(|i| i.modifiers.shift);
+                        *focused_row = Some(row_idx);
+                        apply_selection_toggle(
+                            selected_paths,
+                            last_selected_row,
+                            &selectable_rows,
+                            row_idx,
+                            &file.norm_path,
+                            checked_val,
+                            shift_held,
+                        );
+                    }
+
+                    // Ikon kategori file
+                    let (ic_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    let (ic_kind, ic_color) = if file.is_sparse {
+                        (IconKind::Analyzer, STATUS_AMBER)
+                    } else {
+                        match media_cat {
+                            PreviewCategory::Image => (IconKind::Sparkles, ACCENT_CYAN),
+                            PreviewCategory::Video => (IconKind::Play, STATUS_AMBER),
+                            _ => (IconKind::Analyzer, TEXT_SECONDARY),
+                        }
+                    };
+                    paint_icon(ui.painter(), ic_rect, ic_kind, ic_color);
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&file.name)
+                                        .font(bold_font(12.5))
+                                        .color(if is_previewed {
+                                            ACCENT_CYAN
+                                        } else if is_checked {
+                                            STATUS_AMBER
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if name_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if name_resp.clicked() {
+                                *focused_row = Some(row_idx);
+                                action =
+                                    Some(AnalyzerAction::SelectPreviewFile(file.path.clone()));
+                            }
+
+                            match media_cat {
+                                PreviewCategory::Image => badge(ui, "Foto", ACCENT_CYAN),
+                                PreviewCategory::Video => badge(ui, "Video", STATUS_AMBER),
+                                _ => {}
+                            }
+                            if file.is_sparse {
+                                badge(
+                                    ui,
+                                    &format!("Sparse • Logis {}", format_bytes(file.logical_size)),
+                                    STATUS_AMBER,
+                                );
+                            }
+                        });
+
+                        // Path relatif subfolder (hover menampilkan path lengkap)
+                        let rel_label = if file.rel_dir.is_empty() {
+                            "(folder ini)".to_owned()
+                        } else {
+                            file.rel_dir.clone()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(rel_label)
+                                    .font(mono_font(10.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .sense(Sense::hover()),
+                        )
+                        .on_hover_text(file.path.display().to_string());
+
+                        // Bar proporsional teranimasi
+                        let bar_w = (ui.available_width() - 280.0).clamp(110.0, 420.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(vec2(bar_w, 5.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_rect, CornerRadius::same(3), BG_CARD);
+                        let bar_t = anim.bar_factor(row_idx);
+                        let anim_w = (bar_rect.width() * ratio * bar_t).max(
+                            if file.size_on_disk > 0 && bar_t > 0.02 {
+                                3.0
+                            } else {
+                                0.0
+                            },
+                        );
+                        let fill_rect =
+                            egui::Rect::from_min_size(bar_rect.min, vec2(anim_w, bar_rect.height()));
+                        let bar_color = if file.is_sparse {
+                            STATUS_AMBER
+                        } else {
+                            STATUS_EMERALD
+                        };
+                        ui.painter()
+                            .rect_filled(fill_rect, CornerRadius::same(3), bar_color);
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let rb_enabled = can_delete && !is_busy;
+                        let rb_btn = egui::Button::new(
+                            egui::RichText::new("Recycle Bin")
+                                .size(11.0)
+                                .color(if rb_enabled { STATUS_ROSE } else { TEXT_MUTED }),
+                        )
+                        .fill(if rb_enabled {
+                            with_alpha(STATUS_ROSE, 18)
+                        } else {
+                            BG_CARD
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if rb_enabled {
+                                with_alpha(STATUS_ROSE, 80)
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(76.0, 26.0));
+                        let mut rb_resp = ui.add_enabled(rb_enabled, rb_btn);
+                        if let Some(reason) = deny_reason.as_deref() {
+                            rb_resp = rb_resp.on_disabled_hover_text(reason);
+                        } else if rb_enabled && rb_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if rb_resp.clicked() {
+                            action = Some(AnalyzerAction::RequestDelete(PendingAnalyzerDelete {
+                                name: file.name.clone(),
+                                path: file.path.clone(),
+                                size_on_disk: file.size_on_disk,
+                                is_dir: false,
+                            }));
+                        }
+
+                        let exp_btn = egui::Button::new(
+                            egui::RichText::new("Explorer").size(11.0).color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(64.0, 26.0));
+                        let exp_resp = ui.add(exp_btn);
+                        if exp_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if exp_resp.clicked() {
+                            action = Some(AnalyzerAction::SelectInExplorer(file.path.clone()));
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format_bytes(file.size_on_disk))
+                                .font(mono_font(12.5))
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                });
+            });
+
+        if is_focused {
+            let r = row_frame.response.rect;
+            let bar = egui::Rect::from_min_max(
+                pos2(r.left() + 1.5, r.top() + 7.0),
+                pos2(r.left() + 4.5, r.bottom() - 7.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+            if *scroll_to_focused {
+                row_frame.response.scroll_to_me(Some(Align::Center));
+                *scroll_to_focused = false;
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    // Tombol paginasi bertahap "Muat 200 file lagi"
+    let remaining = flat.cached_entries.len().saturating_sub(visible_len);
+    if remaining > 0 {
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            let next_batch = remaining.min(FLAT_PAGE_SIZE);
+            let more_btn = egui::Button::new(
+                egui::RichText::new(format!(
+                    "Muat {next_batch} file lagi  (menampilkan {} dari {} file)",
+                    format_count(visible_len as u64),
+                    format_count(flat.cached_entries.len() as u64)
+                ))
+                .font(bold_font(11.5))
+                .color(STATUS_EMERALD),
+            )
+            .fill(with_alpha(STATUS_EMERALD, 18))
+            .stroke(Stroke::new(1.0_f32, with_alpha(STATUS_EMERALD, 90)))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(280.0, 32.0));
+            let resp = ui.add(more_btn);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                flat.display_limit = flat.display_limit.saturating_add(FLAT_PAGE_SIZE);
+            }
+        });
+    }
+
+    action
+}
+
+fn flat_filter_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    height: f32,
+) -> bool {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .font(bold_font(11.0))
+            .color(if active { accent } else { TEXT_SECONDARY }),
+    )
+    .fill(if active {
+        with_alpha(accent, 24)
+    } else {
+        BG_CARD
+    })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if active {
+            with_alpha(accent, 110)
+        } else {
+            BORDER_SUBTLE
+        },
+    ))
+    .corner_radius(CornerRadius::same(7))
+    .min_size(vec2(0.0, height));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_large_files_panel(
     ui: &mut egui::Ui,
     large_files: &[LargeFileEntry],
@@ -1286,6 +2374,8 @@ fn show_large_files_panel(
     anim: &TreemapAnimState,
     selected_paths: &mut HashSet<String>,
     last_selected_row: &mut Option<usize>,
+    focused_row: &mut Option<usize>,
+    scroll_to_focused: &mut bool,
     is_busy: bool,
 ) -> Option<AnalyzerAction> {
     if large_files.is_empty() {
@@ -1382,18 +2472,21 @@ fn show_large_files_panel(
             .map(|sel| norm == sel)
             .unwrap_or(false);
         let is_checked = can_delete && selected_paths.contains(norm);
+        let is_focused = *focused_row == Some(row_idx);
         let media_cat = classify_extension(&file.path);
 
-        let (row_fill, row_stroke) = match (is_previewed, is_checked) {
-            (true, true) => (with_alpha(ACCENT_CYAN, 20), with_alpha(STATUS_AMBER, 145)),
-            (true, false) => (with_alpha(ACCENT_CYAN, 18), with_alpha(ACCENT_CYAN, 130)),
-            (false, true) => (with_alpha(STATUS_AMBER, 16), with_alpha(STATUS_AMBER, 115)),
-            (false, false) => (BG_INSET, BORDER_SUBTLE),
+        let (row_fill, row_stroke) = match (is_previewed, is_checked, is_focused) {
+            (true, true, _) => (with_alpha(ACCENT_CYAN, 20), with_alpha(STATUS_AMBER, 165)),
+            (true, false, _) => (with_alpha(ACCENT_CYAN, 18), with_alpha(ACCENT_CYAN, 155)),
+            (false, true, true) => (with_alpha(STATUS_AMBER, 20), with_alpha(ACCENT_CYAN, 175)),
+            (false, true, false) => (with_alpha(STATUS_AMBER, 16), with_alpha(STATUS_AMBER, 115)),
+            (false, false, true) => (with_alpha(ACCENT_CYAN, 11), with_alpha(ACCENT_CYAN, 140)),
+            (false, false, false) => (BG_INSET, BORDER_SUBTLE),
         };
 
-        egui::Frame::new()
+        let row_frame = egui::Frame::new()
             .fill(row_fill)
-            .stroke(Stroke::new(1.0_f32, row_stroke))
+            .stroke(Stroke::new(if is_focused { 1.3_f32 } else { 1.0_f32 }, row_stroke))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -1412,6 +2505,7 @@ fn show_large_files_panel(
                     }
                     if cb_resp.changed() {
                         let shift_held = ui.input(|i| i.modifiers.shift);
+                        *focused_row = Some(row_idx);
                         apply_selection_toggle(
                             selected_paths,
                             last_selected_row,
@@ -1444,6 +2538,7 @@ fn show_large_files_panel(
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if name_resp.clicked() {
+                                *focused_row = Some(row_idx);
                                 action =
                                     Some(AnalyzerAction::SelectPreviewFile(file.path.clone()));
                             }
@@ -1550,6 +2645,19 @@ fn show_large_files_panel(
                     });
                 });
             });
+        if is_focused {
+            let r = row_frame.response.rect;
+            let bar = egui::Rect::from_min_max(
+                pos2(r.left() + 1.5, r.top() + 7.0),
+                pos2(r.left() + 4.5, r.bottom() - 7.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+            if *scroll_to_focused {
+                row_frame.response.scroll_to_me(Some(Align::Center));
+                *scroll_to_focused = false;
+            }
+        }
         ui.add_space(6.0);
     }
 
@@ -1571,6 +2679,20 @@ pub fn show_analyzer_delete_modal(
     let total_bytes: u64 = items.iter().map(|i| i.size_on_disk).sum();
     let mut confirmed = false;
     let mut cancelled = false;
+
+    if !ctx.wants_keyboard_input() {
+        let (enter, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if esc {
+            cancelled = true;
+        } else if enter {
+            confirmed = true;
+        }
+    }
 
     egui::Window::new("rapidisk_analyzer_delete_modal")
         .title_bar(false)
@@ -1849,5 +2971,98 @@ mod tests {
         );
         assert_eq!(selected.len(), 1);
         assert!(selected.contains(r"d:\data\a.bin"));
+    }
+
+    #[test]
+    fn test_analyzer_go_up_and_clear_focus() {
+        let mut st = AnalyzerState::default();
+        assert!(!st.go_up_level());
+
+        st.nav_indices = vec![0, 2];
+        st.focused_row = Some(3);
+        st.scroll_to_focused = true;
+        st.selected_paths.insert(r"d:\a\b\c.bin".to_owned());
+
+        assert!(st.go_up_level());
+        assert_eq!(st.nav_indices, vec![0]);
+        assert_eq!(st.focused_row, None);
+        assert!(!st.scroll_to_focused);
+        assert!(st.selected_paths.is_empty());
+
+        assert!(st.go_up_level());
+        assert!(st.nav_indices.is_empty());
+        assert!(!st.go_up_level());
+    }
+
+    #[test]
+    fn test_flat_filter_search_and_sort() {
+        let make_file = |name: &str, path: &str, size: u64| DiskNode {
+            name: name.to_owned(),
+            path: PathBuf::from(path),
+            is_dir: false,
+            size_on_disk: size,
+            logical_size: size,
+            is_sparse: false,
+            file_count: 1,
+            dir_count: 0,
+            children: Vec::new(),
+        };
+        let sub = DiskNode {
+            name: "renders".to_owned(),
+            path: PathBuf::from(r"D:\Proj\renders"),
+            is_dir: true,
+            size_on_disk: 900,
+            logical_size: 900,
+            is_sparse: false,
+            file_count: 2,
+            dir_count: 0,
+            children: vec![
+                make_file("alpha.mp4", r"D:\Proj\renders\alpha.mp4", 600),
+                make_file("installer.exe", r"D:\Proj\renders\installer.exe", 300),
+            ],
+        };
+        let root = DiskNode {
+            name: "Proj".to_owned(),
+            path: PathBuf::from(r"D:\Proj"),
+            is_dir: true,
+            size_on_disk: 1000,
+            logical_size: 1000,
+            is_sparse: false,
+            file_count: 3,
+            dir_count: 1,
+            children: vec![sub, make_file("banner.png", r"D:\Proj\banner.png", 100)],
+        };
+
+        let mut flat = FlatViewState::default();
+        rebuild_flat_cache(&root, &mut flat);
+        assert_eq!(flat.total_files_in_scope, 3);
+        assert_eq!(flat.cached_entries.len(), 3);
+        // Default SizeDesc
+        assert_eq!(flat.cached_entries[0].name, "alpha.mp4");
+        assert_eq!(flat.cached_entries[2].name, "banner.png");
+
+        // Sort SizeAsc
+        flat.sort = FlatSortOrder::SizeAsc;
+        rebuild_flat_cache(&root, &mut flat);
+        assert_eq!(flat.cached_entries[0].name, "banner.png");
+
+        // Sort NameAsc
+        flat.sort = FlatSortOrder::NameAsc;
+        rebuild_flat_cache(&root, &mut flat);
+        assert_eq!(flat.cached_entries[0].name, "alpha.mp4");
+        assert_eq!(flat.cached_entries[1].name, "banner.png");
+        assert_eq!(flat.cached_entries[2].name, "installer.exe");
+
+        // Filter kategori Arsip/Installer
+        flat.category = FlatCategoryFilter::ArchiveInstaller;
+        rebuild_flat_cache(&root, &mut flat);
+        assert_eq!(flat.cached_entries.len(), 1);
+        assert_eq!(flat.cached_entries[0].name, "installer.exe");
+
+        // Pencarian berdasarkan nama subfolder ("renders")
+        flat.category = FlatCategoryFilter::All;
+        flat.search_query = "RENDERS".to_owned();
+        rebuild_flat_cache(&root, &mut flat);
+        assert_eq!(flat.cached_entries.len(), 2);
     }
 }

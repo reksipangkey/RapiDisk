@@ -6,6 +6,27 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [Unreleased]
+
+---
+
+## [1.2.0] - 2026-12-27
+
+### Ditambahkan
+- **Sub-Tab "Semua File — Flat" di Analisis Disk:**
+  - Menampilkan seluruh file dari folder aktif beserta semua subfoldernya dalam satu daftar rata tanpa folder agar file di dalam subfolder dapat dilihat, dipilih massal, dan dihapus langsung tanpa berpindah-pindah folder.
+  - Dilengkapi search bar kustom (ikon pencarian, lebar dinamis bebas tumpang-tindih, tombol hapus `×` inline), filter kategori (*Semua*, *Foto*, *Video*, *Arsip/Installer*, *Lainnya*), pilihan urutan (*Terbesar*, *Terkecil*, *Nama A–Z*), path relatif subfolder dengan tooltip path lengkap, serta cache daftar terurut + paginasi bertahap 200 item (**Muat 200 file lagi**) untuk menjaga 60 FPS pada folder besar.
+  - Terintegrasi penuh dengan multi-seleksi checkbox (`Shift+Klik`), navigasi keyboard (`↑`/`↓`, `Space`, `Enter`, `Delete`, `Ctrl+A`), **Live Preview**, serta guardrail proteksi sistem dan whitelist.
+- **Sistem Pintasan Keyboard Lengkap & Modal Panduan (`?` / `F1`):**
+  - **Analisis Disk (Ranked Bars & File Terbesar):** Navigasi kursor fokus baris (`↑`/`↓`, `Home`/`End`) dengan *auto-scroll* dan **Live Preview** otomatis saat panel pratinjau terbuka, seleksi rentang (`Shift+↑`/`↓`), centang item (`Space`), *drill-down* folder / buka Preview & Lightbox (`Enter`), naik satu level folder (`Backspace`), pilih semua (`Ctrl+A`), navigasi file pratinjau (`←`/`→`), hapus aman lewat modal konfirmasi Recycle Bin (`Delete` → `Enter`), serta pembatalan bertingkat (`Esc`).
+  - **Pintasan Global & Modal:** Pindah antar 5 tab dengan `Ctrl+1` s.d. `Ctrl+5`, pindai ulang kontekstual dengan `F5` (*Pindai Folder Ini* / *Pindai Drive* / *Pindai Semua*), serta `Esc` pada modal konfirmasi dan laporan.
+  - **Modal Panduan Pintasan:** Dapat dibuka kapan saja lewat tombol **`?`**, **`F1`**, atau tombol **`?`** ringkas di footer Sidebar. Seluruh pintasan otomatis nonaktif saat mengetik di kotak input teks.
+
+### Diperbaiki
+- **Tombol Explorer pada Path Berspasi / Karakter Khusus:** Mengganti pemanggilan argumen CLI `explorer.exe /select,...` yang terpotong tanda kutip saat path mengandung spasi (sehingga membuka *Documents*) menjadi Win32 Shell API `SHOpenFolderAndSelectItems` (dengan fallback `raw_arg`), sehingga Explorer kini selalu membuka folder tempat file berada dan langsung menyorot filenya.
+
+---
+
 ## [1.1.0] - 2026-12-27
 
 ### Ditambahkan
@@ -43,5 +64,7 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/reksipangkey/RapiDisk/releases/tag/v1.0.0

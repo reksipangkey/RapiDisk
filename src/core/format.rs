@@ -69,19 +69,81 @@ pub fn format_count(n: u64) -> String {
     out
 }
 
+/// Menyiapkan string path bersih untuk Windows Explorer (menghapus prefiks `\\?\` bila aman).
+fn clean_explorer_path(path: &Path) -> String {
+    let raw = path.display().to_string().replace('/', r"\");
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw
+    }
+}
+
 /// Membuka folder atau drive di Windows Explorer.
 pub fn open_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("Folder tidak ditemukan: {}", path.display()));
     }
+    let clean = clean_explorer_path(path);
     std::process::Command::new("explorer.exe")
-        .arg(path)
+        .arg(clean)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Gagal membuka Explorer: {e}"))
 }
 
-/// Membuka Windows Explorer dan langsung menyorot file/folder target (`explorer /select,<path>`).
+/// Membuka Windows Explorer dan langsung menyorot file/folder target.
+/// Menggunakan Win32 `SHOpenFolderAndSelectItems` agar path berspasi, koma, dan Unicode
+/// selalu membuka folder yang tepat (tidak fallback ke Documents), dengan fallback `raw_arg`.
+#[cfg(windows)]
+pub fn open_select_in_explorer(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    if !path.exists() {
+        return Err(format!("Item tidak ditemukan: {}", path.display()));
+    }
+
+    let clean = clean_explorer_path(path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&clean)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = co_hr >= 0;
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let shell_ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        if shell_ok {
+            return Ok(());
+        }
+    }
+
+    // Fallback CLI dengan `raw_arg` agar tanda kutip hanya membungkus path, bukan `/select,`
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{clean}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Gagal membuka Explorer: {e}"))
+}
+
+#[cfg(not(windows))]
 pub fn open_select_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("Item tidak ditemukan: {}", path.display()));
