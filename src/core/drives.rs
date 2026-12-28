@@ -1,3 +1,5 @@
+use crate::core::disk_temp::{query_hardware_for_letters, DiskHardwareInfo};
+use crate::core::elevation::is_elevated;
 use std::path::PathBuf;
 
 /// Tingkat kesehatan kapasitas drive sesuai PRD Bagian 2.1:
@@ -44,6 +46,7 @@ pub struct DriveInfo {
     pub used_percent: f32,
     pub free_percent: f32,
     pub health: DriveHealth,
+    pub hardware: DiskHardwareInfo,
 }
 
 /// Memindai seluruh drive lokal & removable yang siap dibaca di Windows.
@@ -153,7 +156,18 @@ pub fn list_drives() -> Vec<DriveInfo> {
             used_percent,
             free_percent,
             health,
+            hardware: DiskHardwareInfo::default(),
         });
+    }
+
+    if !drives.is_empty() {
+        let letters: Vec<String> = drives.iter().map(|d| d.letter.clone()).collect();
+        let mut hw_map = query_hardware_for_letters(&letters, is_elevated());
+        for d in &mut drives {
+            if let Some(hw) = hw_map.remove(&d.letter) {
+                d.hardware = hw;
+            }
+        }
     }
 
     drives

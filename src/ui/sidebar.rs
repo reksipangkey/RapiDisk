@@ -1,5 +1,6 @@
 use crate::app::NavTab;
 use crate::core::format::format_bytes_compact;
+use crate::core::updater::current_app_version;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, with_alpha, ACCENT_CYAN, BG_CARD, BG_CARD_HOVER, BG_INSET, BG_SIDEBAR,
@@ -13,6 +14,8 @@ pub enum SidebarAction {
     RequestAdminMode,
     RescanAll,
     OpenShortcutsHelp,
+    OpenUpdateModal,
+    CheckForUpdates,
 }
 
 pub struct SidebarBadges {
@@ -23,6 +26,8 @@ pub struct SidebarBadges {
     pub is_analyzing: bool,
     pub fast_copy_progress: Option<u8>,
     pub history_count: usize,
+    pub update_available_tag: Option<String>,
+    pub is_checking_update: bool,
 }
 
 pub fn show_sidebar(
@@ -212,15 +217,80 @@ pub fn show_sidebar(
                                         action = SidebarAction::OpenShortcutsHelp;
                                     }
 
-                                    ui.label(
-                                        egui::RichText::new("v1.4")
-                                            .size(10.5)
-                                            .color(TEXT_MUTED),
-                                    );
+                                    let ver_text = if badges.is_checking_update {
+                                        "Cek...".to_owned()
+                                    } else {
+                                        format!("v{}", current_app_version())
+                                    };
+                                    let ver_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(ver_text)
+                                                    .size(10.5)
+                                                    .color(if badges.update_available_tag.is_some() {
+                                                        STATUS_EMERALD
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_text(
+                                            "Klik untuk cek pembaruan RapiDisk",
+                                        );
+                                    if ver_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if ver_resp.clicked() {
+                                        if badges.update_available_tag.is_some() {
+                                            action = SidebarAction::OpenUpdateModal;
+                                        } else {
+                                            action = SidebarAction::CheckForUpdates;
+                                        }
+                                    }
                                 },
                             );
                         });
                     });
+
+                // Pill Notifikasi Update Tersedia (di atas kartu Mode Standar)
+                if let Some(tag) = &badges.update_available_tag {
+                    let desired_size = vec2(ui.available_width(), 32.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
+                    let bg = if resp.hovered() {
+                        with_alpha(STATUS_EMERALD, 40)
+                    } else {
+                        with_alpha(STATUS_EMERALD, 24)
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(8), bg);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, with_alpha(STATUS_EMERALD, 120)),
+                        StrokeKind::Inside,
+                    );
+                    let ic_rect = egui::Rect::from_center_size(
+                        pos2(rect.left() + 18.0, rect.center().y),
+                        vec2(14.0, 14.0),
+                    );
+                    paint_icon(painter, ic_rect, IconKind::Sparkles, STATUS_EMERALD);
+                    painter.text(
+                        pos2(rect.left() + 32.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("Update {tag}"),
+                        bold_font(12.0),
+                        STATUS_EMERALD,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let resp =
+                        resp.on_hover_text("Klik untuk melihat catatan rilis & pasang pembaruan");
+                    if resp.clicked() {
+                        action = SidebarAction::OpenUpdateModal;
+                    }
+                }
             });
         });
 

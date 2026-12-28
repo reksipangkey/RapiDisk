@@ -23,6 +23,7 @@ pub enum IconKind {
     Lock,
     Play,
     FastCopy,
+    Thermometer,
 }
 
 /// Menggambar ikon vektor tajam langsung via `egui::Painter` (bebas missing glyph di segala DPI).
@@ -319,6 +320,22 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 ],
                 stroke,
             ));
+        }
+        IconKind::Thermometer => {
+            // Ikon termometer vektor: tabung tipis + pentol bawah + garis merkuri
+            let stem_w = (s * 0.24).max(3.0);
+            let stem = Rect::from_min_max(
+                pos2(c.x - stem_w * 0.5, c.y - s * 0.40),
+                pos2(c.x + stem_w * 0.5, c.y + s * 0.14),
+            );
+            painter.rect_stroke(stem, CornerRadius::same(3), stroke, StrokeKind::Middle);
+            let bulb_center = pos2(c.x, c.y + s * 0.24);
+            let bulb_r = (s * 0.19).max(2.6);
+            painter.circle_filled(bulb_center, bulb_r, color);
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.12), bulb_center],
+                Stroke::new((s * 0.13).max(1.5), color),
+            );
         }
     }
 }

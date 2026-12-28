@@ -1,4 +1,5 @@
 use crate::core::cleaner::{CleanTarget, CleanerCategory};
+use crate::core::disk_temp::{DiskHardwareInfo, DiskTempHealth, DiskTempStatus};
 use crate::core::drives::{DriveHealth, DriveInfo};
 use crate::core::format::{format_bytes, format_count};
 use crate::ui::icons::{paint_icon, IconKind};
@@ -78,6 +79,7 @@ pub enum DashboardAction {
     None,
     OpenCleaner,
     RescanAll,
+    RequestAdminMode,
     OpenDriveExplorer(PathBuf),
     AnalyzeDrive(PathBuf),
 }
@@ -316,7 +318,7 @@ pub fn show_dashboard(
             );
         });
     } else {
-        let col_count = if ui.available_width() >= 980.0 && drives.len() >= 3 {
+        let col_count = if ui.available_width() >= 1020.0 && drives.len() >= 3 {
             3
         } else if ui.available_width() >= 580.0 {
             2
@@ -439,7 +441,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<
 
         ui.add_space(14.0);
 
-        // Footer kartu: Tombol Analisis & Explorer
+        // Footer kartu: Tombol Analisis & Explorer di kiri, Badge Suhu Disk di kanan
         ui.horizontal(|ui| {
             if subtle_accent_button(ui, "Analisis", IconKind::Analyzer, ACCENT_CYAN) {
                 act = Some(DashboardAction::AnalyzeDrive(drive.root_path.clone()));
@@ -447,10 +449,238 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<
             if subtle_button(ui, "Explorer", IconKind::FolderOpen, true) {
                 act = Some(DashboardAction::OpenDriveExplorer(drive.root_path.clone()));
             }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if drive_temp_badge(ui, &drive.hardware) {
+                    act = Some(DashboardAction::RequestAdminMode);
+                }
+            });
         });
     });
 
     act
+}
+
+/// Badge pill suhu disk di sudut kanan bawah kartu drive lengkap dengan tooltip detail hardware.
+/// Mengembalikan `true` apabila pengguna mengeklik pill `"Suhu (Admin)"` pada Mode Standar.
+fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
+    match &hw.temp {
+        DiskTempStatus::Available(reading) => {
+            let color = match reading.health {
+                DiskTempHealth::Normal => STATUS_EMERALD,
+                DiskTempHealth::Warm => STATUS_AMBER,
+                DiskTempHealth::Hot => STATUS_ROSE,
+            };
+            let label = format!("{} °C", reading.temp_c);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label, mono_font(12.0), color);
+            let desired = vec2(galley.size().x + 30.0, 28.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(7), with_alpha(color, 22));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, with_alpha(color, 95)),
+                StrokeKind::Inside,
+            );
+            let ic_rect = egui::Rect::from_center_size(
+                pos2(rect.left() + 13.0, rect.center().y),
+                vec2(13.5, 13.5),
+            );
+            paint_icon(painter, ic_rect, IconKind::Thermometer, color);
+            painter.galley(
+                pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                Color32::TRANSPARENT,
+            );
+
+            resp.on_hover_ui(|ui| {
+                ui.set_max_width(300.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Suhu Disk: {} °C ({})",
+                        reading.temp_c,
+                        reading.health.label()
+                    ))
+                    .font(bold_font(12.5))
+                    .color(color),
+                );
+                if let Some(model) = &hw.model {
+                    ui.label(
+                        egui::RichText::new(format!("Model: {model}"))
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                }
+                let mut dev_parts = Vec::new();
+                if let Some(num) = hw.physical_disk_number {
+                    dev_parts.push(format!("PhysicalDrive{num}"));
+                }
+                if let Some(bus) = &hw.bus_type {
+                    dev_parts.push(format!("Bus: {bus}"));
+                }
+                if !dev_parts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(dev_parts.join(" • "))
+                            .font(mono_font(10.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                if !reading.extra_sensors.is_empty() {
+                    let extras: Vec<String> = reading
+                        .extra_sensors
+                        .iter()
+                        .map(|t| format!("{t} °C"))
+                        .collect();
+                    ui.label(
+                        egui::RichText::new(format!("Sensor tambahan: {}", extras.join(", ")))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                let (warn_c, hot_c, from_sensor) = reading.effective_thresholds();
+                let thresh_kind = if from_sensor {
+                    "Ambang sensor"
+                } else {
+                    "Ambang standar"
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{thresh_kind}: Hangat {warn_c} °C • Panas {hot_c} °C"
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Sumber: {} • Auto-refresh 5 dtk",
+                        reading.source.label()
+                    ))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+
+            false
+        }
+        DiskTempStatus::RequiresAdmin => {
+            let label = "Suhu (Admin)";
+            let desired = vec2(96.0, 28.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+            let hovered = resp.hovered();
+            let fg = if hovered { ACCENT_CYAN } else { TEXT_SECONDARY };
+            let bg = if hovered {
+                with_alpha(ACCENT_CYAN, 20)
+            } else {
+                BG_INSET
+            };
+            let border = if hovered {
+                with_alpha(ACCENT_CYAN, 110)
+            } else {
+                BORDER_SUBTLE
+            };
+
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(7), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            let ic_rect = egui::Rect::from_center_size(
+                pos2(rect.left() + 13.0, rect.center().y),
+                vec2(13.0, 13.0),
+            );
+            paint_icon(painter, ic_rect, IconKind::Thermometer, fg);
+            painter.text(
+                pos2(rect.left() + 23.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                bold_font(10.5),
+                fg,
+            );
+
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let resp = resp.on_hover_ui(|ui| {
+                ui.set_max_width(270.0);
+                ui.label(
+                    egui::RichText::new("Suhu Disk Memerlukan Mode Admin")
+                        .font(bold_font(12.0))
+                        .color(ACCENT_CYAN),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Kernel Windows mewajibkan hak akses Administrator untuk membaca sensor NVMe/SMART. Klik untuk beralih ke Mode Admin (UAC).",
+                    )
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+                );
+                if let Some(num) = hw.physical_disk_number {
+                    ui.label(
+                        egui::RichText::new(format!("Perangkat terpetakan: PhysicalDrive{num}"))
+                            .font(mono_font(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+            resp.clicked()
+        }
+        DiskTempStatus::Unavailable => {
+            let desired = vec2(52.0, 28.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(7), BG_INSET);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                StrokeKind::Inside,
+            );
+            let ic_rect = egui::Rect::from_center_size(
+                pos2(rect.left() + 13.0, rect.center().y),
+                vec2(13.0, 13.0),
+            );
+            paint_icon(painter, ic_rect, IconKind::Thermometer, TEXT_MUTED);
+            painter.text(
+                pos2(rect.left() + 23.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "N/A",
+                mono_font(10.5),
+                TEXT_MUTED,
+            );
+
+            resp.on_hover_ui(|ui| {
+                ui.set_max_width(260.0);
+                ui.label(
+                    egui::RichText::new("Sensor Suhu Tidak Tersedia")
+                        .font(bold_font(12.0))
+                        .color(TEXT_PRIMARY),
+                );
+                if let Some(model) = &hw.model {
+                    ui.label(
+                        egui::RichText::new(format!("Model: {model}"))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Perangkat atau enclosure USB ini tidak mengekspos sensor suhu ke Windows.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            });
+            false
+        }
+    }
 }
 
 /// Menggambar Ring / Donut Gauge melingkar tajam via `egui::Painter`.

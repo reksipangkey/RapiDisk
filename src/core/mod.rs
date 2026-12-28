@@ -1,5 +1,6 @@
 pub mod cleaner;
 pub mod config;
+pub mod disk_temp;
 pub mod drives;
 pub mod elevation;
 pub mod fast_copy;
@@ -11,3 +12,4 @@ pub mod process;
 pub mod relocate;
 pub mod safety;
 pub mod scanner;
+pub mod updater;

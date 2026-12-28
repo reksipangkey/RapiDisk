@@ -3,6 +3,9 @@ use crate::core::cleaner::{
     CleanMode, CleanReport, CleanTarget, CleanerCategory, DeletePreference, TargetScanOutcome,
 };
 use crate::core::config::{config_dir, load_config, save_config, RapiDiskConfig};
+use crate::core::disk_temp::{
+    query_hardware_for_letters, DiskHardwareInfo, DiskTempHealth, DiskTempStatus,
+};
 use crate::core::drives::{list_drives, DriveHealth, DriveInfo};
 use crate::core::elevation;
 use crate::core::fast_copy::{
@@ -25,6 +28,10 @@ use crate::core::safety::{normalize_windows_path, validate_custom_target_dir};
 use crate::core::scanner::{
     delete_item_to_recycle_bin, scan_directory_parallel, ScanProgress, ScanResult,
     LARGE_FILE_THRESHOLD_BYTES, MAX_LARGE_FILES,
+};
+use crate::core::updater::{
+    check_latest_release, current_app_version, download_and_verify_installer, launch_installer,
+    open_url_in_browser, ReleaseInfo, UpdateDownloadProgress,
 };
 use crate::ui::analyzer_view::{
     show_analyzer_delete_modal, AnalyzerAction, AnalyzerState, AnalyzerSubView,
@@ -49,11 +56,13 @@ use crate::ui::shortcuts::{
 use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarBadges};
 use crate::ui::theme::{apply_theme, setup_fonts};
 use crate::ui::toast::ToastManager;
+use crate::ui::update_modal::{show_update_modal, UpdateAction, UpdateUiState};
 use crate::ui::views::{show_main_content, MainContentAction};
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -166,6 +175,16 @@ enum BgEvent {
     FastCopyFinished {
         outcome: Result<FastCopyReport, String>,
     },
+    UpdateCheckFinished {
+        manual: bool,
+        outcome: Result<Option<ReleaseInfo>, String>,
+    },
+    UpdateDownloadFinished {
+        outcome: Result<PathBuf, String>,
+    },
+    DiskTempsUpdated {
+        readings: HashMap<String, DiskHardwareInfo>,
+    },
 }
 
 pub struct RapiDiskApp {
@@ -189,6 +208,10 @@ pub struct RapiDiskApp {
     history_ui: HistoryUiState,
     dashboard_anim: DashboardAnimState,
     shortcuts_modal_open: bool,
+    update_ui: UpdateUiState,
+    last_temp_poll: Instant,
+    is_polling_temps: bool,
+    warned_hot_disks: HashSet<u32>,
     toasts: ToastManager,
     brand_icon: Option<egui::TextureHandle>,
     bg_tx: Sender<BgEvent>,
@@ -252,13 +275,21 @@ impl RapiDiskApp {
             history_ui: HistoryUiState::default(),
             dashboard_anim: DashboardAnimState::new(),
             shortcuts_modal_open: false,
+            update_ui: UpdateUiState::default(),
+            last_temp_poll: Instant::now(),
+            is_polling_temps: false,
+            warned_hot_disks: HashSet::new(),
             toasts: ToastManager::default(),
             brand_icon,
             bg_tx,
             bg_rx,
         };
 
+        app.check_hot_disk_warnings();
         app.start_background_scan(&cc.egui_ctx, false);
+        if app.config.auto_check_updates {
+            app.start_update_check(&cc.egui_ctx, false);
+        }
         app
     }
 
@@ -852,6 +883,8 @@ impl RapiDiskApp {
                 } => {
                     self.is_scanning = false;
                     self.drives = drives;
+                    self.last_temp_poll = Instant::now();
+                    self.check_hot_disk_warnings();
                     self.maintenance.recycle_bin_size = recycle_bin.0;
                     self.maintenance.recycle_bin_items = recycle_bin.1;
 
@@ -1237,6 +1270,227 @@ impl RapiDiskApp {
                             self.toasts.error("Salin Cepat Gagal", Some(err));
                         }
                     }
+                }
+                BgEvent::UpdateCheckFinished { manual, outcome } => {
+                    self.update_ui.checking = false;
+                    match outcome {
+                        Ok(Some(info)) => {
+                            let is_skipped = !manual
+                                && self.config.skipped_update_version.as_deref()
+                                    == Some(info.version.as_str());
+                            if !is_skipped {
+                                if manual
+                                    && self.config.skipped_update_version.as_deref()
+                                        == Some(info.version.as_str())
+                                {
+                                    self.config.skipped_update_version = None;
+                                    let _ = save_config(&self.config);
+                                }
+                                let tag = info.tag_name.clone();
+                                self.update_ui.available_release = Some(info);
+                                self.update_ui.banner_dismissed = false;
+                                self.update_ui.download_error = None;
+                                if manual {
+                                    self.update_ui.modal_open = true;
+                                }
+                                self.toasts.info(
+                                    format!("Pembaruan RapiDisk {tag} Tersedia"),
+                                    Some(
+                                        "Klik banner hijau atau tombol Update di sidebar untuk memasang."
+                                            .to_owned(),
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            self.update_ui.available_release = None;
+                            if manual {
+                                self.toasts.success(
+                                    "Sudah Versi Terbaru",
+                                    Some(format!(
+                                        "RapiDisk v{} adalah rilis terbaru.",
+                                        current_app_version()
+                                    )),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.toasts.warning("Gagal Memeriksa Pembaruan", Some(err));
+                            }
+                        }
+                    }
+                }
+                BgEvent::UpdateDownloadFinished { outcome } => {
+                    self.update_ui.downloading = false;
+                    self.update_ui.download_progress = None;
+                    match outcome {
+                        Ok(installer_path) => match launch_installer(&installer_path) {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                self.update_ui.download_error = Some(err.clone());
+                                self.toasts
+                                    .error("Gagal Menjalankan Installer", Some(err));
+                            }
+                        },
+                        Err(err) => {
+                            self.update_ui.download_error = Some(err.clone());
+                            if err.contains("dibatalkan") {
+                                self.toasts.warning("Unduhan Dibatalkan", Some(err));
+                            } else {
+                                self.toasts
+                                    .error("Gagal Mengunduh Pembaruan", Some(err));
+                            }
+                        }
+                    }
+                }
+                BgEvent::DiskTempsUpdated { mut readings } => {
+                    self.is_polling_temps = false;
+                    self.last_temp_poll = Instant::now();
+                    for drv in &mut self.drives {
+                        if let Some(hw) = readings.remove(&drv.letter) {
+                            drv.hardware = hw;
+                        }
+                    }
+                    self.check_hot_disk_warnings();
+                }
+            }
+        }
+    }
+
+    fn start_temp_poll(&mut self, ctx: &egui::Context) {
+        if self.is_polling_temps || !self.is_admin || self.drives.is_empty() {
+            return;
+        }
+        self.is_polling_temps = true;
+        self.last_temp_poll = Instant::now();
+        let letters: Vec<String> = self.drives.iter().map(|d| d.letter.clone()).collect();
+        let is_admin = self.is_admin;
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let readings = query_hardware_for_letters(&letters, is_admin);
+            let _ = tx.send(BgEvent::DiskTempsUpdated { readings });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn check_hot_disk_warnings(&mut self) {
+        let mut hot_by_phys: HashMap<u32, (i16, Option<String>, Vec<String>)> = HashMap::new();
+        for (idx, drv) in self.drives.iter().enumerate() {
+            if let DiskTempStatus::Available(reading) = &drv.hardware.temp {
+                if reading.health == DiskTempHealth::Hot {
+                    let phys_key = drv
+                        .hardware
+                        .physical_disk_number
+                        .unwrap_or(10_000 + idx as u32);
+                    let entry = hot_by_phys.entry(phys_key).or_insert_with(|| {
+                        (reading.temp_c, drv.hardware.model.clone(), Vec::new())
+                    });
+                    entry.0 = entry.0.max(reading.temp_c);
+                    entry.2.push(drv.letter.clone());
+                }
+            }
+        }
+
+        for (phys_key, (temp_c, model, letters)) in hot_by_phys {
+            if self.warned_hot_disks.insert(phys_key) {
+                let drv_list = letters.join(", ");
+                let model_suffix = model
+                    .map(|m| format!(" ({m})"))
+                    .unwrap_or_default();
+                self.toasts.warning(
+                    format!("Suhu Disk Tinggi ({temp_c} °C)"),
+                    Some(format!(
+                        "Drive {drv_list}{model_suffix} berada pada suhu panas. Periksa aliran udara atau pendinginan PC."
+                    )),
+                );
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_ui.checking || self.update_ui.downloading {
+            return;
+        }
+        self.update_ui.checking = true;
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let outcome = check_latest_release();
+            let _ = tx.send(BgEvent::UpdateCheckFinished { manual, outcome });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        if self.update_ui.downloading {
+            return;
+        }
+        let Some(release) = self.update_ui.available_release.clone() else {
+            return;
+        };
+        let progress = UpdateDownloadProgress::new(release.installer_size);
+        self.update_ui.downloading = true;
+        self.update_ui.download_error = None;
+        self.update_ui.download_progress = Some(progress.clone());
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let outcome = download_and_verify_installer(&release, &progress);
+            let _ = tx.send(BgEvent::UpdateDownloadFinished { outcome });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn handle_update_action(&mut self, ctx: &egui::Context, action: UpdateAction) {
+        match action {
+            UpdateAction::None => {}
+            UpdateAction::OpenModal => {
+                self.update_ui.modal_open = true;
+            }
+            UpdateAction::DismissBanner => {
+                self.update_ui.banner_dismissed = true;
+            }
+            UpdateAction::StartDownload => {
+                self.start_update_download(ctx);
+            }
+            UpdateAction::CancelDownload => {
+                if let Some(prog) = &self.update_ui.download_progress {
+                    prog.cancel();
+                }
+            }
+            UpdateAction::OpenReleaseInBrowser(url) => {
+                if let Err(err) = open_url_in_browser(&url) {
+                    self.toasts.error("Gagal Membuka Browser", Some(err));
+                }
+            }
+            UpdateAction::SkipVersion(ver) => {
+                self.config.skipped_update_version = Some(ver.clone());
+                let _ = save_config(&self.config);
+                self.update_ui.available_release = None;
+                self.update_ui.modal_open = false;
+                self.update_ui.banner_dismissed = false;
+                self.toasts.info(
+                    "Versi Dilewati",
+                    Some(format!(
+                        "Notifikasi otomatis untuk v{ver} disembunyikan. Klik versi di sidebar untuk cek ulang."
+                    )),
+                );
+            }
+            UpdateAction::CheckNow => {
+                self.start_update_check(ctx, true);
+            }
+            UpdateAction::ToggleAutoCheck(enabled) => {
+                self.config.auto_check_updates = enabled;
+                if let Err(err) = save_config(&self.config) {
+                    self.toasts.error("Gagal Menyimpan config.json", Some(err));
                 }
             }
         }
@@ -1739,10 +1993,11 @@ impl RapiDiskApp {
             return;
         }
 
-        // 2. Jika ada modal konfirmasi atau laporan aktif -> serahkan Esc/Enter ke modal tsb.
+        // 2. Jika ada modal konfirmasi, laporan, atau pembaruan aktif -> serahkan Esc/Enter ke modal tsb.
         if self.confirm_permanent_open
             || self.analyzer.pending_delete.is_some()
             || self.active_report.is_some()
+            || self.update_ui.modal_open
         {
             return;
         }
@@ -2004,6 +2259,14 @@ impl eframe::App for RapiDiskApp {
             self.start_relocation_overview_scan(ctx);
         }
 
+        // Auto-refresh suhu disk ringan tiap 5 detik khusus saat berada di Tab Dasbor (Mode Admin)
+        if self.active_tab == NavTab::Dashboard && self.is_admin && !self.drives.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(5));
+            if !self.is_polling_temps && self.last_temp_poll.elapsed() >= Duration::from_secs(5) {
+                self.start_temp_poll(ctx);
+            }
+        }
+
         let badges = SidebarBadges {
             critical_drives: self
                 .drives
@@ -2020,6 +2283,12 @@ impl eframe::App for RapiDiskApp {
             is_analyzing: self.analyzer.is_scanning,
             fast_copy_progress: self.fast_copy.progress_percent(),
             history_count: self.history_store.entries.len(),
+            update_available_tag: self
+                .update_ui
+                .available_release
+                .as_ref()
+                .map(|r| r.tag_name.clone()),
+            is_checking_update: self.update_ui.checking,
         };
 
         // 1. Sidebar Kiri (picu ulang animasi Dasbor bila berpindah masuk ke Tab Dasbor)
@@ -2050,6 +2319,12 @@ impl eframe::App for RapiDiskApp {
             }
             SidebarAction::OpenShortcutsHelp => {
                 self.shortcuts_modal_open = !self.shortcuts_modal_open;
+            }
+            SidebarAction::OpenUpdateModal => {
+                self.update_ui.modal_open = true;
+            }
+            SidebarAction::CheckForUpdates => {
+                self.start_update_check(ctx, true);
             }
         }
 
@@ -2128,6 +2403,7 @@ impl eframe::App for RapiDiskApp {
             &self.history_store,
             &mut self.history_ui,
             &self.dashboard_anim,
+            &self.update_ui,
             selected_preview_norm.as_deref(),
             is_dragging_files,
             self.is_admin,
@@ -2144,6 +2420,9 @@ impl eframe::App for RapiDiskApp {
                 }
                 DashboardAction::RescanAll => {
                     self.start_background_scan(ctx, true);
+                }
+                DashboardAction::RequestAdminMode => {
+                    self.request_admin_elevation(ctx);
                 }
                 DashboardAction::OpenDriveExplorer(path) => {
                     if let Err(err) = open_in_explorer(&path) {
@@ -2169,6 +2448,9 @@ impl eframe::App for RapiDiskApp {
             }
             MainContentAction::History(h_act) => {
                 self.handle_history_action(ctx, h_act);
+            }
+            MainContentAction::Update(upd_act) => {
+                self.handle_update_action(ctx, upd_act);
             }
         }
 
@@ -2205,6 +2487,14 @@ impl eframe::App for RapiDiskApp {
 
         // 6c. Modal Panduan Pintasan Keyboard (? / F1)
         show_shortcuts_modal(ctx, &mut self.shortcuts_modal_open);
+
+        // 6d. Modal Pembaruan RapiDisk (In-App Updater)
+        let upd_modal_act = show_update_modal(
+            ctx,
+            &mut self.update_ui,
+            &mut self.config.auto_check_updates,
+        );
+        self.handle_update_action(ctx, upd_modal_act);
 
         // 7. Floating Toast Notifications
         self.toasts.show(ctx);

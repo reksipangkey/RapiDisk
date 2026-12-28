@@ -3,6 +3,7 @@ use crate::core::cleaner::CleanTarget;
 use crate::core::config::RapiDiskConfig;
 use crate::core::drives::DriveInfo;
 use crate::core::history::HistoryStore;
+use crate::core::updater::current_app_version;
 use crate::ui::analyzer_view::{show_analyzer_view, AnalyzerAction, AnalyzerState};
 use crate::ui::cleaner_view::{show_cleaner_content, CleanerAction, CleanerUiInputs};
 use crate::ui::dashboard::{show_dashboard, DashboardAction, DashboardAnimState};
@@ -14,6 +15,7 @@ use crate::ui::maintenance_view::{
 use crate::ui::theme::{
     bold_font, with_alpha, ACCENT_CYAN, BG_CANVAS, STATUS_EMERALD, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::update_modal::{show_update_banner, UpdateAction, UpdateUiState};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
 pub enum MainContentAction {
@@ -24,6 +26,7 @@ pub enum MainContentAction {
     FastCopy(FastCopyAction),
     Maintenance(MaintenanceAction),
     History(HistoryAction),
+    Update(UpdateAction),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -40,6 +43,7 @@ pub fn show_main_content(
     history_store: &HistoryStore,
     history_ui: &mut HistoryUiState,
     dashboard_anim: &DashboardAnimState,
+    update_ui: &UpdateUiState,
     selected_preview_norm: Option<&str>,
     is_dragging_files: bool,
     is_admin: bool,
@@ -72,8 +76,9 @@ pub fn show_main_content(
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ver_pill = format!("RapiDisk v{}", current_app_version());
                     let (pill_label, pill_color) = match active_tab {
-                        NavTab::Dashboard => ("RapiDisk v1.4", STATUS_EMERALD),
+                        NavTab::Dashboard => (ver_pill.as_str(), STATUS_EMERALD),
                         NavTab::Cleaner => ("4 Grup Terkurasi", STATUS_EMERALD),
                         NavTab::Analyzer => ("Treemap & Preview", STATUS_EMERALD),
                         NavTab::FastCopy => ("Pipeline 8 MB", ACCENT_CYAN),
@@ -84,7 +89,16 @@ pub fn show_main_content(
                 });
             });
 
-            ui.add_space(18.0);
+            if update_ui.available_release.is_some() && !update_ui.banner_dismissed {
+                ui.add_space(12.0);
+                let upd_act = show_update_banner(ui, update_ui);
+                if !matches!(upd_act, UpdateAction::None) {
+                    out = MainContentAction::Update(upd_act);
+                }
+                ui.add_space(12.0);
+            } else {
+                ui.add_space(18.0);
+            }
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])

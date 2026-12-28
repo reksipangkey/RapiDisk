@@ -10,6 +10,21 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.5.0] - 2026-12-29
+
+### Ditambahkan
+- **Informasi Suhu Disk Real-Time di Menu Dasbor:**
+  - Pembacaan sensor suhu disk fisik 100% Pure Rust + Win32 IOCTL (`IOCTL_STORAGE_QUERY_PROPERTY` / `StorageDeviceTemperatureProperty` untuk NVMe/SATA modern dengan fallback `SMART_RCV_DRIVE_DATA` untuk SATA HDD/SSD lawas, tanpa dependensi eksternal maupun proses PowerShell/WMI), lengkap dengan deduplikasi per `PhysicalDriveN` untuk partisi dalam satu disk fisik.
+  - Badge pill suhu berikon termometer vektor (`38 °C`) dengan warna status (*Normal / Hangat / Panas* mengikuti ambang batas bawaan sensor disk + fallback standar `< 48 °C` / `48–59 °C` / `≥ 60 °C`) dan tooltip detail hardware (model disk, `PhysicalDriveN`, tipe bus `NVMe`/`SATA`/`USB`, sensor tambahan, & ambang batas).
+  - Pada **Mode Standar**, tampil badge klik-able **Suhu (Admin)** untuk eskalasi cepat ke Mode Admin (UAC); pada **Mode Admin**, suhu diperbarui otomatis tiap **5 detik** khusus di Tab Dasbor disertai notifikasi Toast peringatan 1× per sesi bila ada disk bersuhu panas.
+- **Notifikasi & Pemasang Pembaruan Otomatis Dalam Aplikasi (*In-App Updater*):**
+  - Pemeriksaan rilis otomatis non-blocking di latar belakang saat startup melalui API native Windows **WinHTTP** (`winhttp.dll`, 0 dependensi eksternal tambahan, HTTPS-only) terhadap GitHub Releases terbaru, dengan perbandingan SemVer terhadap versi aplikasi terpasang dan *silent fallback* saat perangkat offline.
+  - Notifikasi terintegrasi di dalam aplikasi: Toast notifikasi, banner pembaruan ringkas di bagian atas konten, badge pill **Update vX.Y.Z** di Sidebar, serta label versi yang dapat diklik untuk memeriksa pembaruan secara manual kapan saja.
+  - **Modal Pembaruan RapiDisk** berisi perbandingan versi, ukuran installer, catatan rilis (*release notes*) yang dapat digulir, tombol **Unduh & Pasang Sekarang** dengan progress bar live & tombol batal, tombol **Buka di GitHub**, opsi **Lewati Versi Ini**, serta preferensi **Cek pembaruan otomatis saat aplikasi dibuka** di `config.json`.
+  - **Verifikasi Integritas SHA-256** (Pure Rust FIPS 180-4) terhadap `SHA256SUMS.txt` sebelum meluncurkan installer resmi Inno Setup dari `%TEMP%\RapiDisk-Update\`; berkas otomatis dibatalkan & dihapus jika hash tidak cocok.
+
+---
+
 ## [1.4.0] - 2026-12-27
 
 ### Ditambahkan
@@ -88,7 +103,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.1.0...v1.2.0

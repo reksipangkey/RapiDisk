@@ -39,7 +39,8 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebVi
 
 - **Windows SmartScreen:** Saat pertama kali menjalankan installer/portable, Windows SmartScreen mungkin menampilkan peringatan karena binary belum ditandatangani sertifikat berbayar — klik **More info → Run anyway**.
 - **Tanpa dependensi tambahan:** Tidak membutuhkan Node.js, WebView2, .NET Runtime, maupun FFmpeg eksternal.
-- **Mode Admin (UAC):** Opsional; hanya diminta saat membersihkan kategori **Sistem** atau menjalankan **WinSxS Cleanup (`DISM`)**.
+- **Mode Admin (UAC):** Opsional; hanya diminta saat membersihkan kategori **Sistem**, menjalankan **WinSxS Cleanup (`DISM`)**, atau membaca **sensor suhu disk**.
+- **Pembaruan Dalam Aplikasi (*In-App Updater*):** RapiDisk otomatis mengecek rilis terbaru di GitHub secara non-blocking saat dibuka (dapat diatur di modal pembaruan) serta mendukung unduh & pasang installer resmi lengkap dengan verifikasi **SHA-256** otomatis.
 
 ---
 
@@ -69,6 +70,7 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebVi
 
 ### 1. Dasbor Drive (*Overview*)
 - Pemantauan real-time seluruh drive lokal/USB dengan **Donut Gauge** melingkar beranimasi (`egui::Painter`) dan indikator kesehatan (**Sehat** ≥ 25%, **Waspada** 15%–24%, **Kritis** < 15%).
+- **Informasi Suhu Disk Real-Time:** Pembacaan sensor NVMe/SATA via Pure Win32 IOCTL (`StorageDeviceTemperatureProperty` + fallback `SMART_RCV_DRIVE_DATA`) dengan badge pill termometer berwarna status (*Normal / Hangat / Panas*), tooltip detail hardware (model SSD/HDD, `PhysicalDriveN`, tipe bus, ambang batas), auto-refresh ringan tiap 5 detik di Mode Admin, serta Toast peringatan 1× bila disk terlalu panas.
 - **Hero Card "Potensi Optimasi"** menampilkan animasi *count-up* KPI, bar komposisi kategori (*Aman*, *Browser & Kreatif*, *Sistem*), serta **Total Pernah Dihemat** kumulatif lintas sesi.
 
 ### 2. Pembersih Terkurasi Dinamis (*Dynamic Cleaner*)

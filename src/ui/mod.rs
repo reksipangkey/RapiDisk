@@ -12,4 +12,5 @@ pub mod sidebar;
 pub mod theme;
 pub mod toast;
 pub mod treemap;
+pub mod update_modal;
 pub mod views;

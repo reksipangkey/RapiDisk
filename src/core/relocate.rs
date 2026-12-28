@@ -292,6 +292,7 @@ mod tests {
                 used_percent: 90.0,
                 free_percent: 10.0,
                 health: DriveHealth::Critical,
+                hardware: Default::default(),
             },
             DriveInfo {
                 letter: "D:".to_owned(),
@@ -305,6 +306,7 @@ mod tests {
                 used_percent: 80.0,
                 free_percent: 20.0,
                 health: DriveHealth::Warning,
+                hardware: Default::default(),
             },
             DriveInfo {
                 letter: "F:".to_owned(),
@@ -318,6 +320,7 @@ mod tests {
                 used_percent: 25.0,
                 free_percent: 75.0,
                 health: DriveHealth::Healthy,
+                hardware: Default::default(),
             },
         ];
 

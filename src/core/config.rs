@@ -10,12 +10,31 @@ pub struct CustomTargetConfig {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RapiDiskConfig {
     #[serde(default)]
     pub custom_targets: Vec<CustomTargetConfig>,
     #[serde(default)]
     pub whitelist: Vec<String>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+}
+
+impl Default for RapiDiskConfig {
+    fn default() -> Self {
+        Self {
+            custom_targets: Vec::new(),
+            whitelist: Vec::new(),
+            auto_check_updates: true,
+            skipped_update_version: None,
+        }
+    }
 }
 
 impl RapiDiskConfig {
@@ -154,6 +173,32 @@ mod tests {
         save_config_to(&cfg, &path).unwrap();
         let loaded = load_config_from(&path);
         assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_config_defaults_and_update_prefs_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rapidisk_cfg_upd_{nanos}.json"));
+
+        // JSON format lama tanpa field update -> auto_check_updates default true
+        fs::write(&path, r#"{"custom_targets":[],"whitelist":[]}"#).unwrap();
+        let legacy = load_config_from(&path);
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.skipped_update_version, None);
+
+        let mut updated = legacy;
+        updated.auto_check_updates = false;
+        updated.skipped_update_version = Some("1.5.0".to_owned());
+        save_config_to(&updated, &path).unwrap();
+
+        let reloaded = load_config_from(&path);
+        assert!(!reloaded.auto_check_updates);
+        assert_eq!(reloaded.skipped_update_version.as_deref(), Some("1.5.0"));
 
         let _ = fs::remove_file(&path);
     }
