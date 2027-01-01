@@ -39,6 +39,45 @@ pub struct CleanerUiInputs {
     pub whitelist_path: String,
     pub show_empty_targets: bool,
     pub expanded_targets: HashSet<String>,
+    pub focused_target_id: Option<String>,
+    pub scroll_to_focused: bool,
+}
+
+/// Mengembalikan daftar `target.id` yang saat ini tampil di Tab Pembersih sesuai urutan visual
+/// (Aman -> Browser & Kreatif -> Sistem -> Kustom) untuk navigasi keyboard `↑` / `↓`.
+pub fn visible_cleaner_target_ids(
+    targets: &[CleanTarget],
+    is_admin: bool,
+    show_empty_targets: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for category in [
+        CleanerCategory::Safe,
+        CleanerCategory::BrowserCreative,
+        CleanerCategory::System,
+    ] {
+        let hide_empty = !show_empty_targets && (category != CleanerCategory::System || is_admin);
+        let mut indices: Vec<usize> = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.category == category && (!hide_empty || !t.is_empty_after_scan()))
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by(|&a, &b| {
+            targets[b]
+                .size_bytes
+                .cmp(&targets[a].size_bytes)
+                .then_with(|| targets[b].file_count.cmp(&targets[a].file_count))
+                .then_with(|| a.cmp(&b))
+        });
+        for i in indices {
+            out.push(targets[i].id.clone());
+        }
+    }
+    for t in targets.iter().filter(|t| t.category == CleanerCategory::Custom) {
+        out.push(t.id.clone());
+    }
+    out
 }
 
 /// Konten utama scrollable Tab 2 — Pembersih Terkurasi (4 Grup Dinamis).
@@ -143,6 +182,8 @@ pub fn show_cleaner_content(
 
     ui.add_space(12.0);
 
+    let focused_id_clone = inputs.focused_target_id.clone();
+
     // 1. Grup 1 — Aman (Safe Quick Clean)
     if let Some(a) = show_category_group(
         ui,
@@ -158,6 +199,8 @@ pub fn show_cleaner_content(
         false,
         inputs.show_empty_targets,
         &mut inputs.expanded_targets,
+        focused_id_clone.as_deref(),
+        &mut inputs.scroll_to_focused,
     ) {
         action = a;
     }
@@ -179,6 +222,8 @@ pub fn show_cleaner_content(
         false,
         inputs.show_empty_targets,
         &mut inputs.expanded_targets,
+        focused_id_clone.as_deref(),
+        &mut inputs.scroll_to_focused,
     ) {
         action = a;
     }
@@ -204,6 +249,8 @@ pub fn show_cleaner_content(
         !is_admin,
         inputs.show_empty_targets,
         &mut inputs.expanded_targets,
+        focused_id_clone.as_deref(),
+        &mut inputs.scroll_to_focused,
     ) {
         action = a;
     }
@@ -234,6 +281,8 @@ fn show_category_group(
     show_admin_banner: bool,
     show_empty_targets: bool,
     expanded_targets: &mut HashSet<String>,
+    focused_target_id: Option<&str>,
+    scroll_to_focused: &mut bool,
 ) -> Option<CleanerAction> {
     let mut action = None;
 
@@ -384,6 +433,7 @@ fn show_category_group(
             });
         } else {
             for idx in visible_indices {
+                let is_focused = focused_target_id == Some(targets[idx].id.as_str());
                 if let Some(a) = target_row(
                     ui,
                     &mut targets[idx],
@@ -392,6 +442,8 @@ fn show_category_group(
                     false,
                     show_empty_targets,
                     expanded_targets,
+                    is_focused,
+                    scroll_to_focused,
                 ) {
                     action = Some(a);
                 }
@@ -534,11 +586,13 @@ fn show_custom_and_whitelist_group(
         ui.add_space(8.0);
 
         let mut has_custom = false;
+        let focused_custom = inputs.focused_target_id.clone();
         for target in targets
             .iter_mut()
             .filter(|t| t.category == CleanerCategory::Custom)
         {
             has_custom = true;
+            let is_focused = focused_custom.as_deref() == Some(target.id.as_str());
             if let Some(a) = target_row(
                 ui,
                 target,
@@ -547,6 +601,8 @@ fn show_custom_and_whitelist_group(
                 true,
                 inputs.show_empty_targets,
                 &mut inputs.expanded_targets,
+                is_focused,
+                &mut inputs.scroll_to_focused,
             ) {
                 action = Some(a);
             }
@@ -1286,6 +1342,8 @@ fn target_row(
     removable_custom: bool,
     show_empty_targets: bool,
     expanded_targets: &mut HashSet<String>,
+    is_focused: bool,
+    scroll_to_focused: &mut bool,
 ) -> Option<CleanerAction> {
     let mut act = None;
     let locked_admin = target.is_locked_for_user(is_admin);
@@ -1301,10 +1359,16 @@ fn target_row(
         .count();
 
     let row_frame = egui::Frame::new()
-        .fill(BG_INSET)
+        .fill(if is_focused {
+            with_alpha(ACCENT_CYAN, 20)
+        } else {
+            BG_INSET
+        })
         .stroke(Stroke::new(
-            1.0_f32,
-            if locked_admin || is_empty {
+            if is_focused { 1.3_f32 } else { 1.0_f32 },
+            if is_focused {
+                ACCENT_CYAN
+            } else if locked_admin || is_empty {
                 BORDER_SUBTLE
             } else if partial_counts.is_some() {
                 with_alpha(STATUS_AMBER, 105)
@@ -1317,7 +1381,7 @@ fn target_row(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12));
 
-    row_frame.show(ui, |ui| {
+    let row_resp = row_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             // Checkbox atau ikon Gembok jika butuh Mode Admin
@@ -1744,7 +1808,22 @@ fn target_row(
                 target.sync_selected_from_locations();
             }
         }
-    });
+    })
+    .response;
+
+    if is_focused {
+        let r = row_resp.rect;
+        let bar = egui::Rect::from_min_max(
+            pos2(r.left() + 1.0, r.top() + 6.0),
+            pos2(r.left() + 4.0, r.bottom() - 6.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+        if *scroll_to_focused {
+            row_resp.scroll_to_me(Some(Align::Center));
+            *scroll_to_focused = false;
+        }
+    }
 
     act
 }

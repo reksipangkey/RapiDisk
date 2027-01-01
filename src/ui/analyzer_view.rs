@@ -212,6 +212,7 @@ pub enum AnalyzerAction {
     RequestDelete(PendingAnalyzerDelete),
     RequestDeleteBatch(Vec<PendingAnalyzerDelete>),
     SendToFastCopy(Vec<PathBuf>),
+    FindDuplicatesInFolder(PathBuf),
 }
 
 #[derive(Clone)]
@@ -1019,6 +1020,24 @@ pub fn show_analyzer_view(
                     .clicked()
                 {
                     action = AnalyzerAction::OpenFolder(current_path.clone());
+                }
+
+                let dup_btn = egui::Button::new(
+                    egui::RichText::new("Cari Duplikat")
+                        .font(bold_font(11.5))
+                        .color(STATUS_AMBER),
+                )
+                .fill(with_alpha(STATUS_AMBER, 18))
+                .stroke(Stroke::new(1.0_f32, with_alpha(STATUS_AMBER, 85)))
+                .corner_radius(CornerRadius::same(7));
+                let dup_resp = ui
+                    .add(dup_btn)
+                    .on_hover_text("Cari file duplikat di folder/drive aktif ini");
+                if dup_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if dup_resp.clicked() {
+                    action = AnalyzerAction::FindDuplicatesInFolder(current_path.clone());
                 }
 
                 if can_go_up {

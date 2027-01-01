@@ -23,6 +23,7 @@ pub enum IconKind {
     Lock,
     Play,
     FastCopy,
+    Duplicates,
     Thermometer,
 }
 
@@ -320,6 +321,29 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 ],
                 stroke,
             ));
+        }
+        IconKind::Duplicates => {
+            // Dua lembar dokumen identik bertumpuk + tanda sama dengan (=)
+            let back = Rect::from_min_max(
+                pos2(c.x - s * 0.36, c.y - s * 0.36),
+                pos2(c.x + s * 0.10, c.y + s * 0.16),
+            );
+            painter.rect_stroke(back, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let front = Rect::from_min_max(
+                pos2(c.x - s * 0.10, c.y - s * 0.14),
+                pos2(c.x + s * 0.36, c.y + s * 0.36),
+            );
+            painter.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let lx = front.left() + s * 0.11;
+            let rx = front.right() - s * 0.11;
+            painter.line_segment(
+                [pos2(lx, front.center().y - s * 0.06), pos2(rx, front.center().y - s * 0.06)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(lx, front.center().y + s * 0.06), pos2(rx, front.center().y + s * 0.06)],
+                stroke,
+            );
         }
         IconKind::Thermometer => {
             // Ikon termometer vektor: tabung tipis + pentol bawah + garis merkuri

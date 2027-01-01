@@ -5,6 +5,7 @@ use crate::core::fast_copy::{
 };
 use crate::core::format::{format_bytes, format_count, format_duration_secs};
 use crate::core::safety::normalize_windows_path;
+use crate::core::shell_integration::ExplorerMenuStatus;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, card_frame, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CANVAS, BG_CARD,
@@ -30,6 +31,8 @@ pub enum FastCopyAction {
     CancelTransfer,
     RetryFailed,
     OpenDestFolder(PathBuf),
+    InstallExplorerMenu,
+    UninstallExplorerMenu,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +53,9 @@ pub struct FastCopyUiState {
     pub is_running: bool,
     pub active_progress: Option<FastCopyProgress>,
     pub last_report: Option<FastCopyReport>,
+    pub focused_source_row: Option<usize>,
+    pub scroll_to_focused: bool,
+    pub explorer_menu_status: ExplorerMenuStatus,
     // Telemetri kecepatan live (rolling sparkline)
     pub speed_samples_mbps: VecDeque<f32>,
     pub current_speed_mbps: f64,
@@ -71,6 +77,9 @@ impl Default for FastCopyUiState {
             is_running: false,
             active_progress: None,
             last_report: None,
+            focused_source_row: None,
+            scroll_to_focused: false,
+            explorer_menu_status: ExplorerMenuStatus::NotInstalled,
             speed_samples_mbps: VecDeque::with_capacity(MAX_SPEED_SAMPLES),
             current_speed_mbps: 0.0,
             peak_speed_mbps: 0.0,
@@ -82,6 +91,16 @@ impl Default for FastCopyUiState {
 }
 
 impl FastCopyUiState {
+    pub fn clamp_focus(&mut self) {
+        if self.sources.is_empty() {
+            self.focused_source_row = None;
+        } else if let Some(idx) = self.focused_source_row {
+            if idx >= self.sources.len() {
+                self.focused_source_row = Some(self.sources.len() - 1);
+            }
+        }
+    }
+
     /// Menambahkan satu atau banyak path sumber ke antrean dengan deduplikasi otomatis.
     /// Mengembalikan jumlah item baru yang berhasil ditambahkan.
     pub fn add_sources(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
@@ -195,6 +214,115 @@ pub fn show_fast_copy_view(
 ) -> FastCopyAction {
     let mut action = FastCopyAction::None;
     let running = state.is_running;
+
+    // 0. Bar Integrasi Menu Klik Kanan Windows Explorer (HKCU, tanpa Admin)
+    inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (ic, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            let (status_text, status_color) = match &state.explorer_menu_status {
+                ExplorerMenuStatus::InstalledCurrentExe => ("Aktif", STATUS_EMERALD),
+                ExplorerMenuStatus::InstalledDifferentExe(_) => ("Path Berubah", STATUS_AMBER),
+                ExplorerMenuStatus::NotInstalled => ("Belum Terpasang", TEXT_MUTED),
+            };
+            paint_icon(ui.painter(), ic, IconKind::Sparkles, status_color);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Integrasi Klik Kanan Windows Explorer")
+                            .font(bold_font(12.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    pill(ui, status_text, status_color);
+                });
+                let desc = match &state.explorer_menu_status {
+                    ExplorerMenuStatus::InstalledDifferentExe(old) => format!(
+                        "Terdaftar di lokasi lain ({old}). Klik 'Perbarui Path' agar menunjuk ke .exe ini."
+                    ),
+                    _ => "Submenu RapiDisk: Salin/Pindah Cepat & Tempel Cepat (Ctrl+C/X -> Shift+Klik Kanan di Win 11).".to_owned(),
+                };
+                ui.label(egui::RichText::new(desc).size(11.0).color(TEXT_SECONDARY));
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                match &state.explorer_menu_status {
+                    ExplorerMenuStatus::InstalledCurrentExe => {
+                        let rm_btn = egui::Button::new(
+                            egui::RichText::new("Hapus dari Explorer")
+                                .font(bold_font(11.5))
+                                .color(STATUS_ROSE),
+                        )
+                        .fill(with_alpha(STATUS_ROSE, 20))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(STATUS_ROSE, 90)))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(138.0, 28.0));
+                        let r = ui.add(rm_btn);
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
+                            action = FastCopyAction::UninstallExplorerMenu;
+                        }
+                    }
+                    ExplorerMenuStatus::InstalledDifferentExe(_) => {
+                        let rm_btn = egui::Button::new(
+                            egui::RichText::new("Hapus")
+                                .size(11.5)
+                                .color(STATUS_ROSE),
+                        )
+                        .fill(with_alpha(STATUS_ROSE, 18))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(STATUS_ROSE, 80)))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(62.0, 28.0));
+                        if ui.add(rm_btn).clicked() {
+                            action = FastCopyAction::UninstallExplorerMenu;
+                        }
+                        let upd_btn = egui::Button::new(
+                            egui::RichText::new("Perbarui Path")
+                                .font(bold_font(11.5))
+                                .color(BG_CANVAS),
+                        )
+                        .fill(STATUS_AMBER)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(104.0, 28.0));
+                        let r = ui.add(upd_btn);
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
+                            action = FastCopyAction::InstallExplorerMenu;
+                        }
+                    }
+                    ExplorerMenuStatus::NotInstalled => {
+                        let add_btn = egui::Button::new(
+                            egui::RichText::new("Pasang ke Explorer")
+                                .font(bold_font(11.5))
+                                .color(BG_CANVAS),
+                        )
+                        .fill(STATUS_EMERALD)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(138.0, 28.0));
+                        let r = ui
+                            .add(add_btn)
+                            .on_hover_text("Pasang submenu RapiDisk ke HKCU tanpa perlu Admin");
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
+                            action = FastCopyAction::InstallExplorerMenu;
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    ui.add_space(12.0);
 
     // 1. Kartu Sumber (Drop Zone + Daftar File/Folder)
     card_frame().show(ui, |ui| {
@@ -370,82 +498,117 @@ pub fn show_fast_copy_view(
                         .max_height(170.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            let mut scrolled_focus = false;
                             for (idx, item) in state.sources.iter().enumerate() {
                                 if idx > 0 {
                                     ui.add_space(4.0);
-                                    ui.separator();
-                                    ui.add_space(4.0);
                                 }
-                                ui.horizontal(|ui| {
-                                    let (ic, _) =
-                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                    paint_icon(
-                                        ui.painter(),
-                                        ic,
-                                        if item.is_dir {
-                                            IconKind::FolderOpen
-                                        } else {
-                                            IconKind::FastCopy
-                                        },
-                                        if item.is_dir {
-                                            ACCENT_CYAN
-                                        } else {
-                                            STATUS_EMERALD
-                                        },
-                                    );
-
-                                    let left_w = (ui.available_width() - 125.0).max(150.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width(left_w);
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.label(
-                                            egui::RichText::new(&item.name)
-                                                .font(bold_font(12.0))
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(item.path.display().to_string())
-                                                .font(mono_font(10.0))
-                                                .color(TEXT_MUTED),
-                                        );
-                                    });
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let rm = egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .font(bold_font(12.0))
-                                                    .color(TEXT_SECONDARY),
-                                            )
-                                            .fill(BG_CARD)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(5))
-                                            .min_size(vec2(22.0, 22.0));
-                                            if ui.add_enabled(!running, rm).clicked() {
-                                                remove_idx = Some(idx);
-                                            }
-                                            let sz_lbl = match item.file_size {
-                                                Some(sz) => format_bytes(sz),
-                                                None => "Folder".to_owned(),
-                                            };
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(sz_lbl)
-                                                        .font(mono_font(11.0))
-                                                        .color(TEXT_SECONDARY),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                let is_focused = state.focused_source_row == Some(idx);
+                                let row_resp = egui::Frame::new()
+                                    .fill(if is_focused {
+                                        with_alpha(ACCENT_CYAN, 22)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(if is_focused {
+                                        Stroke::new(1.0_f32, ACCENT_CYAN)
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ic, _) = ui.allocate_exact_size(
+                                                vec2(14.0, 14.0),
+                                                Sense::hover(),
                                             );
-                                        },
-                                    );
-                                });
+                                            paint_icon(
+                                                ui.painter(),
+                                                ic,
+                                                if item.is_dir {
+                                                    IconKind::FolderOpen
+                                                } else {
+                                                    IconKind::FastCopy
+                                                },
+                                                if item.is_dir {
+                                                    ACCENT_CYAN
+                                                } else {
+                                                    STATUS_EMERALD
+                                                },
+                                            );
+
+                                            let left_w =
+                                                (ui.available_width() - 125.0).max(150.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width(left_w);
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                ui.label(
+                                                    egui::RichText::new(&item.name)
+                                                        .font(bold_font(12.0))
+                                                        .color(if is_focused {
+                                                            ACCENT_CYAN
+                                                        } else {
+                                                            TEXT_PRIMARY
+                                                        }),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        item.path.display().to_string(),
+                                                    )
+                                                    .font(mono_font(10.0))
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            });
+
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let rm = egui::Button::new(
+                                                        egui::RichText::new("×")
+                                                            .font(bold_font(12.0))
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .fill(BG_CARD)
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(vec2(22.0, 22.0));
+                                                    if ui.add_enabled(!running, rm).clicked() {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                    let sz_lbl = match item.file_size {
+                                                        Some(sz) => format_bytes(sz),
+                                                        None => "Folder".to_owned(),
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(sz_lbl)
+                                                                .font(mono_font(11.0))
+                                                                .color(TEXT_SECONDARY),
+                                                        )
+                                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    })
+                                    .response;
+
+                                if is_focused && state.scroll_to_focused {
+                                    row_resp.scroll_to_me(Some(Align::Center));
+                                    scrolled_focus = true;
+                                }
+                            }
+                            if scrolled_focus {
+                                state.scroll_to_focused = false;
                             }
                         });
                 });
             if let Some(idx) = remove_idx {
                 state.sources.remove(idx);
+                state.clamp_focus();
             }
         }
     });

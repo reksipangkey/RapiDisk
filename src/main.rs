@@ -5,12 +5,59 @@ mod core;
 mod ui;
 
 use app::RapiDiskApp;
+use core::shell_integration::{
+    install_explorer_menu, parse_process_cli_args, send_command_to_pipe,
+    try_acquire_single_instance, uninstall_explorer_menu, CliLaunchCommand, DEFAULT_IPC_PIPE_NAME,
+};
 use eframe::egui;
 use std::sync::Arc;
 
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rapidisk.png");
 
 fn main() -> eframe::Result<()> {
+    let initial_cmd = parse_process_cli_args();
+
+    // Perintah senyap untuk Installer / Uninstaller Inno Setup (tanpa membuka jendela GUI)
+    match &initial_cmd {
+        CliLaunchCommand::InstallShellSilent => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = install_explorer_menu(&exe);
+            }
+            return Ok(());
+        }
+        CliLaunchCommand::UninstallShellSilent => {
+            let _ = uninstall_explorer_menu();
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let is_admin_relaunch = std::env::args()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--relaunch-admin"));
+
+    // Single-Instance IPC: jika RapiDisk sudah berjalan, teruskan perintah Explorer & keluar segera.
+    // Khusus saat eskalasi Mode Admin (--relaunch-admin), tunggu sebentar hingga instance standar selesai menutup.
+    let _instance_guard = if is_admin_relaunch {
+        let mut acquired = None;
+        for _ in 0..40 {
+            if let Some(g) = try_acquire_single_instance() {
+                acquired = Some(g);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        acquired
+    } else {
+        match try_acquire_single_instance() {
+            Some(guard) => Some(guard),
+            None => {
+                let _ = send_command_to_pipe(DEFAULT_IPC_PIPE_NAME, &initial_cmd);
+                return Ok(());
+            }
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RapiDisk — Optimasi Penyimpanan")
@@ -23,7 +70,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RapiDisk",
         options,
-        Box::new(|cc| Ok(Box::new(RapiDiskApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RapiDiskApp::new(cc, initial_cmd)))),
     )
 }
 

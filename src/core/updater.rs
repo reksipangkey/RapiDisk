@@ -845,7 +845,7 @@ impl Sha256 {
         }
     }
 
-    pub fn finalize_hex(mut self) -> String {
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
         let total_bits = self.total_bits;
         self.buffer[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -865,10 +865,19 @@ impl Sha256 {
         let final_block = self.buffer;
         self.compress(&final_block);
 
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let digest = self.finalize_bytes();
         let mut hex = String::with_capacity(64);
-        for word in self.state {
+        for b in digest {
             use std::fmt::Write as _;
-            let _ = write!(hex, "{word:08x}");
+            let _ = write!(hex, "{b:02x}");
         }
         hex
     }

@@ -10,6 +10,29 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.6.0] - 2027-01-01
+
+### Ditambahkan
+- **Integrasi Salin Cepat ke Menu Klik Kanan Windows Explorer:**
+  - Submenu rapi **`RapiDisk ▸`** berikon RapiDisk pada menu klik kanan Windows Explorer (via `HKCU\Software\Classes`, **tanpa perlu Admin**, 0 DLL injeksi, 0 crate eksternal): **`Salin Cepat dengan RapiDisk`** & **`Pindah Cepat dengan RapiDisk`** pada file/folder, serta **`Tempel dengan RapiDisk (Salin Cepat)`** pada folder/area kosong/drive.
+  - **Tempel Cepat Otomatis dari Clipboard:** Membaca daftar file/folder dari Clipboard Windows (`CF_HDROP`) beserta deteksi otomatis **`Ctrl+C` (Salin)** vs **`Ctrl+X` (Pindah)** (`Preferred DropEffect`), mengisi tujuan otomatis, lalu langsung memulai transfer.
+  - **Single-Instance & Multi-File Named Pipe IPC:** Memilih banyak file sekaligus di Explorer hanya membuka **1 jendela RapiDisk** dan menggabungkan semua berkas ke satu antrean rapi.
+  - Tombol toggle 1-klik **Pasang / Perbarui Path / Hapus dari Explorer** langsung di Tab **Salin Cepat** (cocok untuk Portable & Installer) + opsi centang di Installer **Inno Setup** (dibersihkan otomatis saat uninstall).
+- **Tab "File Duplikat" (*Duplicate Files Finder* — `Ctrl+4`):**
+  - Mesin deteksi duplikat **3-tahap akurat 100% berkecepatan tinggi** berbasis Pure Rust + Win32 API (*Tahap 1* enumerasi paralel multi-core `FindFirstFileExW` *zero-allocation* & pengelompokan ukuran identik → *Tahap 2* Pre-Hash 2-lapis ultra-ringan `4 KB` awal + cek **anti-hardlink NTFS** inline pada *file handle* yang sama → `4 KB` tengah/akhir khusus kolisi → *Tahap 3* Full **SHA-256 berakselerasi hardware** via Windows CNG `bcrypt.dll` SHA-NI/AVX2 + `FILE_FLAG_SEQUENTIAL_SCAN` + buffer 1 MB; 0 crate eksternal tambahan).
+  - Mendukung pemindaian multi-folder & lintas drive sekaligus (Drive Pills, `+ Tambah Folder`, **Drag & Drop** folder dari Explorer, serta tombol pintas **Cari Duplikat** langsung dari Tab Analisis Disk), filter **Ukuran Minimum** (default `≥ 100 KB`), **Kategori File** (*Foto*, *Video*, *Dokumen*, *Arsip/Installer*, *Audio*), serta opsi cepat **Lewati folder dev** (`node_modules`, `.git`, `target`, `.venv`).
+  - **Smart Auto-Select multi-aturan** (*Pertahankan Terlama*, *Pertahankan Terbaru*, *Pertahankan Path Terpendek*) dengan guard keamanan wajib menyisakan minimal 1 salinan asli per grup + badge peringatan bila seluruh salinan dalam grup dicentang.
+  - Terintegrasi dengan panel **File Preview** (foto/video/teks + Lightbox), navigasi keyboard penuh (`↑`/`↓`, `Shift+↑/↓`, `Shift+Klik`, `Home`/`End` + *auto-scroll* & **Live Preview**, `Space`, `Ctrl+A` Smart Select aman, `Enter` Preview/Lightbox & konfirmasi Recycle Bin, `Delete`, `←`/`→`, `F5`, `Esc`), tombol **Explorer**, mode hapus default **Recycle Bin** + opsi **Hapus Permanen** dengan modal konfirmasi ganda, serta pencatatan ke `Riwayat & Log` (`Hapus Duplikat`).
+- **Pintasan Keyboard Lengkap Lintas Seluruh 7 Tab:**
+  - **Tab Pembersih:** Navigasi fokus target (`↑`/`↓`, `Home`/`End`), centang target (`Space`), *expand/collapse* sub-lokasi (`Enter`/`←`/`→`), pilih/batal pilih semua target berisi (`Ctrl+A`), serta `Esc`.
+  - **Tab Salin Cepat:** Navigasi antrean sumber (`↑`/`↓`, `Home`/`End`), hapus item antrean (`Delete`/`Backspace`), serta Jeda/Lanjutkan transfer (`Space`).
+  - **Semua Tab (Dasbor, Pemeliharaan, Riwayat & Global):** Scroll halaman halus via `↑`/`↓`, `Home`/`End`, dan `PageUp`/`PageDown` + pembaruan Modal Panduan Pintasan (`?` / `F1`).
+
+### Diperbaiki
+- **Pembacaan Suhu SSD NVMe (`C:`, `F:`, dll.) di Dasbor:** Memperbaiki konstanta `StorageDeviceTemperatureProperty` dari `49` (yang merupakan `StorageAdapterProtocolSpecificProperty`) menjadi **`52`** sesuai `winioctl.h` (plus fallback `StorageAdapterTemperatureProperty = 51`), serta menambahkan **Tier 2 fallback NVMe SMART / Health Information Log (`Log Page 0x02`)** agar seluruh SSD NVMe (`stornvme.sys`) menampilkan suhu & ambang sensor secara akurat.
+
+---
+
 ## [1.5.0] - 2026-12-29
 
 ### Ditambahkan
@@ -103,7 +126,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.2.0...v1.3.0

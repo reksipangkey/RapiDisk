@@ -1,6 +1,7 @@
 pub mod analyzer_view;
 pub mod cleaner_view;
 pub mod dashboard;
+pub mod duplicates_view;
 pub mod dwm;
 pub mod fast_copy_view;
 pub mod history_view;

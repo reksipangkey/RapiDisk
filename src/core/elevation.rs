@@ -49,6 +49,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
         .map_err(|e| format!("Gagal menemukan lokasi executable: {e}"))?;
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let params: Vec<u16> = "--relaunch-admin\0".encode_utf16().collect();
     let file: Vec<u16> = exe
         .as_os_str()
         .encode_wide()
@@ -60,7 +61,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
             std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            std::ptr::null(),
+            params.as_ptr(),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )

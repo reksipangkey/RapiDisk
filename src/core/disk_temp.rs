@@ -26,6 +26,7 @@ impl DiskTempHealth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskTempSource {
     StorageProperty,
+    NvmeHealthLog,
     AtaSmart,
 }
 
@@ -33,6 +34,7 @@ impl DiskTempSource {
     pub fn label(self) -> &'static str {
         match self {
             DiskTempSource::StorageProperty => "Win32 Storage Property (NVMe/SATA)",
+            DiskTempSource::NvmeHealthLog => "NVMe SMART / Health Log (0x02)",
             DiskTempSource::AtaSmart => "SATA S.M.A.R.T.",
         }
     }
@@ -158,6 +160,52 @@ pub fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DiskTempRead
         source: DiskTempSource::StorageProperty,
         extra_sensors,
     })
+}
+
+/// Mem-parse 512-byte NVMe SMART / Health Information Log (Log Page `0x02`).
+/// Byte `1..3` = Composite Temperature (Kelvin, LE); byte `200..216` = 8 sensor tambahan (Kelvin, LE).
+pub fn parse_nvme_health_log(log_bytes: &[u8]) -> Option<DiskTempReading> {
+    if log_bytes.len() < 216 {
+        return None;
+    }
+    let comp_kelvin = u16::from_le_bytes([log_bytes[1], log_bytes[2]]);
+    let mut primary_c: Option<i16> = kelvin_to_valid_celsius(comp_kelvin);
+    let mut extra_sensors = Vec::new();
+
+    for i in 0..8 {
+        let off = 200 + i * 2;
+        let k = u16::from_le_bytes([log_bytes[off], log_bytes[off + 1]]);
+        if let Some(c) = kelvin_to_valid_celsius(k) {
+            if primary_c.is_none() {
+                primary_c = Some(c);
+            } else {
+                extra_sensors.push(c);
+            }
+        }
+    }
+
+    let temp_c = primary_c?;
+    let health = classify_temperature(temp_c, None, None);
+    Some(DiskTempReading {
+        temp_c,
+        warning_c: None,
+        critical_c: None,
+        health,
+        source: DiskTempSource::NvmeHealthLog,
+        extra_sensors,
+    })
+}
+
+fn kelvin_to_valid_celsius(kelvin: u16) -> Option<i16> {
+    if kelvin == 0 {
+        return None;
+    }
+    let c = kelvin as i32 - 273;
+    if (-20..=130).contains(&c) {
+        Some(c as i16)
+    } else {
+        None
+    }
 }
 
 /// Mem-parse sektor 512-byte tabel atribut S.M.A.R.T. (fallback SATA HDD/SSD).
@@ -355,7 +403,13 @@ mod win32_ioctl {
     const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
 
     const STORAGE_DEVICE_PROPERTY: u32 = 0;
-    const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 49;
+    const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
+    const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
+    const STORAGE_ADAPTER_TEMPERATURE_PROPERTY: u32 = 51;
+    const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
+    const PROTOCOL_TYPE_NVME: u32 = 3;
+    const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
+    const NVME_LOG_PAGE_HEALTH_INFO: u32 = 2;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -458,9 +512,23 @@ mod win32_ioctl {
 
         let (model, bus_type) = query_device_descriptor(handle.0);
 
-        // Tier 1: Win32 StorageDeviceTemperatureProperty (NVMe, SATA modern, UASP)
-        let reading = query_storage_temperature(handle.0)
-            // Tier 2: Fallback SATA S.M.A.R.T. (SMART_RCV_DRIVE_DATA)
+        // Tier 1: Win32 StorageDeviceTemperatureProperty (52) & AdapterTemperatureProperty (51)
+        let reading = query_storage_temperature(handle.0, STORAGE_DEVICE_TEMPERATURE_PROPERTY)
+            .or_else(|| query_storage_temperature(handle.0, STORAGE_ADAPTER_TEMPERATURE_PROPERTY))
+            // Tier 2: NVMe SMART / Health Information Log (Log Page 0x02) via ProtocolSpecificProperty
+            .or_else(|| {
+                query_nvme_health_log_temperature(
+                    handle.0,
+                    STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY,
+                )
+            })
+            .or_else(|| {
+                query_nvme_health_log_temperature(
+                    handle.0,
+                    STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY,
+                )
+            })
+            // Tier 3: Fallback SATA S.M.A.R.T. (SMART_RCV_DRIVE_DATA)
             .or_else(|| query_ata_smart_temperature(handle.0, disk_num));
 
         let temp = match reading {
@@ -501,9 +569,9 @@ mod win32_ioctl {
         }
     }
 
-    fn query_storage_temperature(handle: HANDLE) -> Option<DiskTempReading> {
+    fn query_storage_temperature(handle: HANDLE, property_id: u32) -> Option<DiskTempReading> {
         let mut query = [0u8; 12];
-        query[0..4].copy_from_slice(&STORAGE_DEVICE_TEMPERATURE_PROPERTY.to_le_bytes());
+        query[0..4].copy_from_slice(&property_id.to_le_bytes());
 
         let mut out_buf = [0u8; 512];
         let mut returned: u32 = 0;
@@ -521,6 +589,66 @@ mod win32_ioctl {
         };
         if ok != 0 && returned >= 40 {
             parse_storage_temperature_descriptor(&out_buf[..returned as usize])
+        } else {
+            None
+        }
+    }
+
+    fn query_nvme_health_log_temperature(
+        handle: HANDLE,
+        property_id: u32,
+    ) -> Option<DiskTempReading> {
+        // STORAGE_PROPERTY_QUERY (8 byte header) + STORAGE_PROTOCOL_SPECIFIC_DATA (40 byte) + 512 byte Log Page
+        const HEADER_BYTES: usize = 8;
+        const PROTO_DATA_BYTES: usize = 40;
+        const LOG_BYTES: usize = 512;
+        let mut buf = vec![0u8; HEADER_BYTES + PROTO_DATA_BYTES + LOG_BYTES];
+
+        // STORAGE_PROPERTY_QUERY
+        buf[0..4].copy_from_slice(&property_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&0u32.to_le_bytes()); // PropertyStandardQuery
+
+        // STORAGE_PROTOCOL_SPECIFIC_DATA (dimulai di offset 8)
+        let p = HEADER_BYTES;
+        buf[p..p + 4].copy_from_slice(&PROTOCOL_TYPE_NVME.to_le_bytes());
+        buf[p + 4..p + 8].copy_from_slice(&NVME_DATA_TYPE_LOG_PAGE.to_le_bytes());
+        buf[p + 8..p + 12].copy_from_slice(&NVME_LOG_PAGE_HEALTH_INFO.to_le_bytes());
+        buf[p + 12..p + 16].copy_from_slice(&0u32.to_le_bytes()); // SubValue
+        buf[p + 16..p + 20].copy_from_slice(&(PROTO_DATA_BYTES as u32).to_le_bytes()); // ProtocolDataOffset
+        buf[p + 20..p + 24].copy_from_slice(&(LOG_BYTES as u32).to_le_bytes()); // ProtocolDataLength
+
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                buf.as_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < HEADER_BYTES + PROTO_DATA_BYTES + 216 {
+            return None;
+        }
+        let data_offset = u32::from_le_bytes([
+            buf[p + 16],
+            buf[p + 17],
+            buf[p + 18],
+            buf[p + 19],
+        ]) as usize;
+        let data_len = u32::from_le_bytes([
+            buf[p + 20],
+            buf[p + 21],
+            buf[p + 22],
+            buf[p + 23],
+        ]) as usize;
+        let start = HEADER_BYTES.saturating_add(data_offset);
+        let end = start.saturating_add(data_len).min(returned as usize);
+        if end > start {
+            parse_nvme_health_log(&buf[start..end])
         } else {
             None
         }
@@ -670,5 +798,23 @@ mod tests {
         let (model, bus) = parse_storage_device_descriptor(&buf);
         assert_eq!(model.as_deref(), Some("Samsung SSD 980 PRO 1TB"));
         assert_eq!(bus.as_deref(), Some("NVMe"));
+    }
+
+    #[test]
+    fn test_parse_nvme_health_log_kelvin_to_celsius() {
+        let mut log = [0u8; 512];
+        // Composite temperature: 314 K -> 41 °C
+        log[1..3].copy_from_slice(&314u16.to_le_bytes());
+        // Sensor 1: 318 K -> 45 °C
+        log[200..202].copy_from_slice(&318u16.to_le_bytes());
+
+        let reading = parse_nvme_health_log(&log).unwrap();
+        assert_eq!(reading.temp_c, 41);
+        assert_eq!(reading.health, DiskTempHealth::Normal);
+        assert_eq!(reading.source, DiskTempSource::NvmeHealthLog);
+        assert_eq!(reading.extra_sensors, vec![45]);
+
+        // Log kosong (0 K) harus None
+        assert!(parse_nvme_health_log(&[0u8; 512]).is_none());
     }
 }

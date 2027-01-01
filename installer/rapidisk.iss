@@ -39,11 +39,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 CreateDesktopShortcut=Buat pintasan RapiDisk di Desktop
-AdditionalShortcuts=Pintasan Tambahan:
+AddExplorerContextMenu=Tambahkan submenu RapiDisk (Salin Cepat) ke menu klik kanan Windows Explorer
+AdditionalShortcuts=Pintasan & Integrasi:
 LaunchAppAfterInstall=Jalankan {#MyAppName} setelah selesai
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"
+Name: "contextmenu"; Description: "{cm:AddExplorerContextMenu}"; GroupDescription: "{cm:AdditionalShortcuts}"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -54,4 +56,8 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment:
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "RapiDisk - Aplikasi Optimasi Penyimpanan"
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-shell"; Tasks: contextmenu; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAppAfterInstall}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-shell"; RunOnceId: "RemoveRapiDiskShellMenu"; Flags: runhidden waituntilterminated

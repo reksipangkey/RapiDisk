@@ -124,54 +124,47 @@ pub fn show_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
             ui.add_space(14.0);
 
             ui.columns(2, |cols| {
-                // Kolom 1: Pintasan Global & Modal
+                // Kolom 1: Global, Pembersih, Salin Cepat & Scroll
                 cols[0].vertical(|ui| {
                     section_heading(ui, "Global & Modal", ACCENT_CYAN);
                     ui.add_space(6.0);
                     inset_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        shortcut_row(ui, "Ctrl + 1..6", "Pindah antar 6 tab navigasi");
-                        shortcut_row(
-                            ui,
-                            "F5",
-                            "Pindai ulang (Folder Ini / Drive / Semua)",
-                        );
+                        shortcut_row(ui, "Ctrl + 1..7", "Pindah antar 7 tab navigasi");
+                        shortcut_row(ui, "F5", "Pindai ulang kontekstual di tab aktif");
+                        shortcut_row(ui, "PgUp / PgDn", "Scroll halaman cepat di semua tab");
                         shortcut_row(ui, "?  /  F1", "Buka atau tutup panduan ini");
-                        shortcut_row(
-                            ui,
-                            "Enter",
-                            "Konfirmasi pada Modal Recycle Bin",
-                        );
-                        shortcut_row(ui, "Esc", "Tutup modal / Lightbox / Preview");
+                        shortcut_row(ui, "Enter", "Konfirmasi cepat Modal Recycle Bin");
+                        shortcut_row(ui, "Esc", "Tutup modal / Lightbox / Preview / fokus");
                     });
-                });
 
-                // Kolom 2: Analisis Disk (Ranked Bars & Preview)
-                cols[1].vertical(|ui| {
-                    section_heading(ui, "Analisis Disk", STATUS_EMERALD);
+                    ui.add_space(10.0);
+                    section_heading(ui, "Pembersih, Salin Cepat & Lainnya", STATUS_AMBER);
                     ui.add_space(6.0);
                     inset_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        shortcut_row(
-                            ui,
-                            "↑  /  ↓",
-                            "Geser fokus baris + Live Preview",
-                        );
+                        shortcut_row(ui, "↑  /  ↓", "Pindah fokus target/antrean atau scroll");
+                        shortcut_row(ui, "Space", "Centang target Pembersih / Jeda Salin");
+                        shortcut_row(ui, "Enter / ← / →", "Expand / collapse sub-lokasi Pembersih");
+                        shortcut_row(ui, "Delete", "Hapus item fokus dari antrean Salin Cepat");
+                        shortcut_row(ui, "Ctrl + A", "Pilih / batal pilih semua target Pembersih");
+                    });
+                });
+
+                // Kolom 2: Analisis Disk & File Duplikat
+                cols[1].vertical(|ui| {
+                    section_heading(ui, "Analisis Disk & File Duplikat", STATUS_EMERALD);
+                    ui.add_space(6.0);
+                    inset_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        shortcut_row(ui, "↑  /  ↓", "Geser fokus baris + Live Preview");
                         shortcut_row(ui, "Shift + ↑/↓", "Seleksi rentang baris aman");
                         shortcut_row(ui, "Home / End", "Lompat ke baris pertama / terakhir");
                         shortcut_row(ui, "Space", "Centang / batal centang baris fokus");
-                        shortcut_row(
-                            ui,
-                            "Enter",
-                            "Masuk folder / buka Preview & Lightbox",
-                        );
-                        shortcut_row(ui, "Backspace", "Naik satu level folder");
-                        shortcut_row(
-                            ui,
-                            "Delete",
-                            "Pindahkan item terpilih/fokus ke Recycle Bin",
-                        );
-                        shortcut_row(ui, "Ctrl + A", "Pilih semua / batal pilih semua");
+                        shortcut_row(ui, "Enter", "Masuk folder / buka Preview & Lightbox");
+                        shortcut_row(ui, "Backspace", "Naik satu level folder (Analisis Disk)");
+                        shortcut_row(ui, "Delete", "Hapus item terpilih/fokus (Modal aman)");
+                        shortcut_row(ui, "Ctrl + A", "Pilih semua / Smart Select aman");
                         shortcut_row(ui, "←  /  →", "File prev / next saat Preview aktif");
                     });
                 });

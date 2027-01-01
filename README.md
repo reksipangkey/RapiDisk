@@ -87,19 +87,24 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebVi
 - **Multi-Seleksi & Aksi Cepat:** Checkbox per baris + `Shift+Klik` rentang, **Pilih Semua / Batal Pilih**, hapus massal ke Recycle Bin di latar belakang, tombol **Salin / Pindah (N)** langsung ke tab **Salin Cepat**, serta tombol **Explorer** native (`SHOpenFolderAndSelectItems`).
 - **File Preview (Foto, Video & Inspector):** Panel pratinjau sisi kanan yang dapat di-resize secara dinamis + **Modal Lightbox** (~84% viewport), **Live Preview** saat navigasi keyboard, dekode foto langsung (`image`), dan thumbnail + metadata durasi/resolusi video bawaan Windows (`IShellItemImageFactory` + `IPropertyStore`).
 
-### 4. Salin & Pindah Cepat (*Fast Copy Engine*)
+### 4. Analisa File Duplikat (*Duplicate Files Finder*)
+- **Pipeline 3-Tahap Akurat 100% & Berkecepatan Tinggi:** Enumerasi paralel multi-core Win32 `FindFirstFileExW` (*zero-allocation*), Pre-Hash 2-lapis `4 KB` awal → tengah/akhir dengan deteksi **anti-hardlink NTFS** inline (`GetFileInformationByHandle`), serta verifikasi Full **SHA-256 berakselerasi hardware** via Windows CNG (`bcrypt.dll` SHA-NI/AVX2 + `FILE_FLAG_SEQUENTIAL_SCAN` + buffer 1 MB).
+- **Multi-Folder / Lintas Drive & Smart Auto-Select:** Mendukung pemindaian banyak folder/drive sekaligus, **Drag & Drop** folder, tombol pintas **Cari Duplikat** dari Analisis Disk, filter ukuran minimum & kategori file, opsi cepat **Lewati folder dev** (`node_modules`, `.git`, `target`, `.venv`), **Smart Auto-Select** (*Pertahankan Terlama / Terbaru / Path Terpendek*) dengan guard wajib menyisakan 1 salinan asli, panel **File Preview** terintegrasi, serta hapus via **Recycle Bin** (default) / **Permanen** (konfirmasi ganda).
+
+### 5. Salin & Pindah Cepat (*Fast Copy Engine*) & Integrasi Windows Explorer
+- **Integrasi Menu Klik Kanan Windows Explorer (HKCU, tanpa Admin):** Submenu rapi **`RapiDisk ▸`** pada klik kanan file, folder, area kosong folder, & drive — mendukung **Salin/Pindah Cepat** (multi-file *single-instance* via Named Pipe IPC), **Tempel dengan RapiDisk** otomatis dari Clipboard (`Ctrl+C` / `Ctrl+X`), tombol toggle 1-klik di Tab Salin Cepat, serta opsi centang pada Installer Inno Setup.
 - **Mesin Transfer Adaptif Pure Rust + Win32:**
   - **File Besar (`≥ 16 MB`):** *Double-buffered 8 MB streaming pipeline* (pembaca & penulis bekerja simultan) + **pra-alokasi ukuran NTFS** + `FILE_FLAG_SEQUENTIAL_SCAN`.
   - **Ribuan File Kecil (`< 16 MB`):** Enumerasi cepat `FindFirstFileExW` + **worker pool multi-thread adaptif** (*Auto / 2 / 4 / 8 / 12* thread) dengan buffer reusable per thread.
   - **Instant Move (`< 5 ms`):** Perpindahan instan otomatis saat mode **Pindah (Move)** pada partisi/drive yang sama.
 - **Input Fleksibel & Kontrol Penuh:** Mendukung **Drag & Drop** dari Windows Explorer, pemilih multi-file native (`GetOpenFileNameW`), kirim langsung dari seleksi **Analisis Disk**, pelestarian timestamp asli (`SetFileTime`), **4 kebijakan konflik** (*Smart Skip*, *Timpa Semua*, *Lewati Ada*, *Ganti Nama*), opsi **Verifikasi Integritas (Checksum)**, **Jeda / Lanjutkan / Batal**, grafik sparkline kecepatan live (`MB/s`) & ETA, serta *graceful skip* dengan tombol **Coba Ulang yang Gagal**.
 
-### 5. Pemeliharaan Windows & Relokasi Cache
+### 6. Pemeliharaan Windows & Relokasi Cache
 - **WinSxS Cleanup (`DISM`)** hybrid UAC, **Disk Cleanup (`cleanmgr`)**, **Storage Sense**, **Recycle Bin**, dan **Cek Status Compact OS** (`compact /compactos:query`).
 - **Auto-Relokasi Cache Developer (`npm` & `pnpm`)** ke drive paling lega (dengan pratinjau perintah, verifikasi otomatis, dan pembersihan opsional cache lama di `C:`), serta panduan + pintasan untuk **Adobe Media Cache** dan **Google DriveFS**.
 
-### 6. Riwayat & Log Aktivitas
-- Pencatatan permanen ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi (*Dry-Run*, *Recycle Bin*, *Permanen*, *Hapus Analyzer*, *Relokasi*, *Pemeliharaan*, *Salin Cepat*), tombol **Salin Log**, dan pintasan folder konfigurasi.
+### 7. Riwayat & Log Aktivitas
+- Pencatatan permanen ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi (*Dry-Run*, *Recycle Bin*, *Permanen*, *Hapus Analyzer*, *Hapus Duplikat*, *Relokasi*, *Pemeliharaan*, *Salin Cepat*), tombol **Salin Log**, dan pintasan folder konfigurasi.
 
 ---
 
@@ -109,14 +114,14 @@ Tekan **`?`** atau **`F1`** kapan saja di dalam aplikasi (atau klik tombol **`?`
 
 | Konteks | Tombol | Aksi |
 |---|---|---|
-| **Global** | `Ctrl + 1..6` | Berpindah antar 6 tab (*Dasbor*, *Pembersih*, *Analisis Disk*, *Salin Cepat*, *Pemeliharaan*, *Riwayat*) |
-| **Global** | `F5` | Pindai ulang kontekstual (*Pindai Folder Ini* / *Pindai Drive* / *Pindai Semua*) |
+| **Global** | `Ctrl + 1..7` | Berpindah antar 7 tab (*Dasbor*, *Pembersih*, *Analisis Disk*, *File Duplikat*, *Salin Cepat*, *Pemeliharaan*, *Riwayat*) |
+| **Global** | `F5` / `PgUp` / `PgDn` | Pindai ulang kontekstual / Scroll halaman cepat di semua tab |
 | **Global** | `?` atau `F1` | Buka / tutup Modal Panduan Pintasan Keyboard |
-| **Analisis Disk** | `↑` / `↓`, `Home` / `End` | Geser kursor fokus baris + *auto-scroll* + **Live Preview** (saat panel Preview terbuka) |
-| **Analisis Disk** | `Shift + ↑/↓` | Seleksi rentang cepat (melewati item terlindungi) |
-| **Analisis Disk** | `Space` / `Ctrl + A` | Centang baris fokus / Pilih semua baris aman |
-| **Analisis Disk** | `Enter` / `Backspace` | Masuk folder atau buka Preview & Lightbox / Naik satu level folder |
-| **Analisis Disk** | `Delete` → `Enter` | Buka Modal Konfirmasi Recycle Bin → konfirmasi cepat (`Esc` untuk batal) |
+| **Analisis Disk & Duplikat** | `↑` / `↓`, `Home` / `End` | Geser kursor fokus baris + *auto-scroll* + **Live Preview** (saat panel Preview terbuka) |
+| **Analisis Disk & Duplikat** | `Shift + ↑/↓` / `Ctrl + A` | Seleksi rentang aman / Pilih semua (Smart Select aman di Duplikat) |
+| **Analisis Disk & Duplikat** | `Space` / `Enter` / `Backspace` | Centang baris fokus / Masuk folder atau buka Preview & Lightbox / Naik level folder |
+| **Analisis Disk & Duplikat** | `Delete` → `Enter` | Buka Modal Konfirmasi Recycle Bin → konfirmasi cepat (`Esc` untuk batal) |
+| **Pembersih & Salin Cepat** | `↑`/`↓`, `Space`, `Enter`/`←`/`→`, `Delete` | Navigasi target/antrean, centang target atau Jeda/Lanjut transfer, *expand/collapse* sub-lokasi, hapus item antrean |
 | **Preview / Modal** | `←` / `→` / `Esc` | File prev/next saat Preview aktif / Tutup modal, Lightbox, Preview, atau bersihkan pilihan |
 
 ---
@@ -136,16 +141,16 @@ Tekan **`?`** atau **`F1`** kapan saja di dalam aplikasi (atau klik tombol **`?`
 
 ### Perintah
 ```powershell
-# Jalankan seluruh unit test (50 tests)
+# Jalankan seluruh unit test (70 tests)
 cargo test
 
-# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5 MB)
+# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5,5 MB)
 cargo build --release
 
 # (Opsional) Build Installer Windows (.exe) menggunakan Inno Setup 6
-iscc /DMyAppVersion=1.4.0 installer\rapidisk.iss
+iscc /DMyAppVersion=1.6.0 installer\rapidisk.iss
 ```
-Hasil installer tersimpan di `installer\dist\RapiDisk-v1.4.0-setup-x64.exe`.
+Hasil installer tersimpan di `installer\dist\RapiDisk-v1.6.0-setup-x64.exe`.
 
 ---
 

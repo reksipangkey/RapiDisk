@@ -7,9 +7,13 @@ use crate::core::disk_temp::{
     query_hardware_for_letters, DiskHardwareInfo, DiskTempHealth, DiskTempStatus,
 };
 use crate::core::drives::{list_drives, DriveHealth, DriveInfo};
+use crate::core::duplicates::{
+    execute_duplicate_delete, scan_duplicates, DupDeleteMode, DuplicateDeleteReport,
+    DuplicateScanConfig, DuplicateScanProgress, DuplicateScanResult,
+};
 use crate::core::elevation;
 use crate::core::fast_copy::{
-    execute_fast_copy, FastCopyConfig, FastCopyProgress, FastCopyReport,
+    execute_fast_copy, CopyOperation, FastCopyConfig, FastCopyProgress, FastCopyReport,
 };
 use crate::core::format::{
     format_bytes, format_count, open_in_explorer, open_recycle_bin, open_select_in_explorer,
@@ -29,6 +33,10 @@ use crate::core::scanner::{
     delete_item_to_recycle_bin, scan_directory_parallel, ScanProgress, ScanResult,
     LARGE_FILE_THRESHOLD_BYTES, MAX_LARGE_FILES,
 };
+use crate::core::shell_integration::{
+    install_explorer_menu, query_explorer_menu_status, read_clipboard_files, spawn_ipc_server,
+    uninstall_explorer_menu, CliLaunchCommand, DEFAULT_IPC_PIPE_NAME,
+};
 use crate::core::updater::{
     check_latest_release, current_app_version, download_and_verify_installer, launch_installer,
     open_url_in_browser, ReleaseInfo, UpdateDownloadProgress,
@@ -38,10 +46,13 @@ use crate::ui::analyzer_view::{
     PendingAnalyzerDelete,
 };
 use crate::ui::cleaner_view::{
-    show_clean_report_modal, show_cleaner_sticky_bar, show_permanent_confirm_modal, CleanerAction,
-    CleanerUiInputs,
+    show_clean_report_modal, show_cleaner_sticky_bar, show_permanent_confirm_modal,
+    visible_cleaner_target_ids, CleanerAction, CleanerUiInputs,
 };
 use crate::ui::dashboard::{DashboardAction, DashboardAnimState};
+use crate::ui::duplicates_view::{
+    show_duplicates_confirm_modal, show_duplicates_sticky_bar, DuplicatesAction, DuplicatesUiState,
+};
 use crate::ui::dwm::apply_dark_titlebar;
 use crate::ui::fast_copy_view::{FastCopyAction, FastCopyUiState};
 use crate::ui::history_view::{HistoryAction, HistoryUiState};
@@ -69,16 +80,18 @@ pub enum NavTab {
     Dashboard,
     Cleaner,
     Analyzer,
+    Duplicates,
     FastCopy,
     Maintenance,
     History,
 }
 
 impl NavTab {
-    pub const ALL: [NavTab; 6] = [
+    pub const ALL: [NavTab; 7] = [
         NavTab::Dashboard,
         NavTab::Cleaner,
         NavTab::Analyzer,
+        NavTab::Duplicates,
         NavTab::FastCopy,
         NavTab::Maintenance,
         NavTab::History,
@@ -89,6 +102,7 @@ impl NavTab {
             NavTab::Dashboard => "Dasbor",
             NavTab::Cleaner => "Pembersih",
             NavTab::Analyzer => "Analisis Disk",
+            NavTab::Duplicates => "File Duplikat",
             NavTab::FastCopy => "Salin Cepat",
             NavTab::Maintenance => "Pemeliharaan",
             NavTab::History => "Riwayat & Log",
@@ -100,6 +114,7 @@ impl NavTab {
             NavTab::Dashboard => "Dasbor Drive",
             NavTab::Cleaner => "Pembersih Terkurasi",
             NavTab::Analyzer => "Analisis Disk Visual",
+            NavTab::Duplicates => "Analisa File Duplikat",
             NavTab::FastCopy => "Salin & Pindah Cepat",
             NavTab::Maintenance => "Pemeliharaan & Relokasi Cache",
             NavTab::History => "Riwayat & Log Aktivitas",
@@ -113,6 +128,9 @@ impl NavTab {
                 "Bersihkan target Aman, Browser/Kreatif, Sistem (Admin), dan Target Kustom."
             }
             NavTab::Analyzer => "Peta treemap interaktif, pratinjau media, dan daftar file terbesar.",
+            NavTab::Duplicates => {
+                "Temukan berkas identik 100% (SHA-256 3-tahap), anti-hardlink NTFS, & Smart Auto-Select."
+            }
             NavTab::FastCopy => {
                 "Transfer file besar (pipeline 8 MB + pra-alokasi NTFS) & ribuan file paralel."
             }
@@ -128,6 +146,7 @@ impl NavTab {
             NavTab::Dashboard => IconKind::Dashboard,
             NavTab::Cleaner => IconKind::Cleaner,
             NavTab::Analyzer => IconKind::Analyzer,
+            NavTab::Duplicates => IconKind::Duplicates,
             NavTab::FastCopy => IconKind::FastCopy,
             NavTab::Maintenance => IconKind::Maintenance,
             NavTab::History => IconKind::History,
@@ -185,6 +204,13 @@ enum BgEvent {
     DiskTempsUpdated {
         readings: HashMap<String, DiskHardwareInfo>,
     },
+    DuplicateScanFinished {
+        result: DuplicateScanResult,
+    },
+    DuplicateDeleteFinished {
+        report: DuplicateDeleteReport,
+    },
+    ShellCommandReceived(CliLaunchCommand),
 }
 
 pub struct RapiDiskApp {
@@ -201,6 +227,7 @@ pub struct RapiDiskApp {
     is_cleaning: bool,
     active_report: Option<CleanReport>,
     analyzer: AnalyzerState,
+    duplicates: DuplicatesUiState,
     preview: PreviewUiState,
     fast_copy: FastCopyUiState,
     maintenance: MaintenanceUiState,
@@ -208,10 +235,12 @@ pub struct RapiDiskApp {
     history_ui: HistoryUiState,
     dashboard_anim: DashboardAnimState,
     shortcuts_modal_open: bool,
+    pending_page_scroll_y: f32,
     update_ui: UpdateUiState,
     last_temp_poll: Instant,
     is_polling_temps: bool,
     warned_hot_disks: HashSet<u32>,
+    last_shell_batch_at: Option<Instant>,
     toasts: ToastManager,
     brand_icon: Option<egui::TextureHandle>,
     bg_tx: Sender<BgEvent>,
@@ -219,7 +248,7 @@ pub struct RapiDiskApp {
 }
 
 impl RapiDiskApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_cmd: CliLaunchCommand) -> Self {
         let _loaded_fonts = setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
         apply_dark_titlebar(cc);
@@ -254,6 +283,9 @@ impl RapiDiskApp {
         maintenance.recycle_bin_size = rb_size;
         maintenance.recycle_bin_items = rb_items;
 
+        let mut fast_copy = FastCopyUiState::default();
+        fast_copy.explorer_menu_status = query_explorer_menu_status();
+
         let mut app = Self {
             active_tab: NavTab::Dashboard,
             is_admin,
@@ -268,27 +300,41 @@ impl RapiDiskApp {
             is_cleaning: false,
             active_report: None,
             analyzer,
+            duplicates: DuplicatesUiState::default(),
             preview: PreviewUiState::default(),
-            fast_copy: FastCopyUiState::default(),
+            fast_copy,
             maintenance,
             history_store,
             history_ui: HistoryUiState::default(),
             dashboard_anim: DashboardAnimState::new(),
             shortcuts_modal_open: false,
+            pending_page_scroll_y: 0.0,
             update_ui: UpdateUiState::default(),
             last_temp_poll: Instant::now(),
             is_polling_temps: false,
             warned_hot_disks: HashSet::new(),
+            last_shell_batch_at: None,
             toasts: ToastManager::default(),
             brand_icon,
             bg_tx,
             bg_rx,
         };
 
+        // Nyalakan server Named Pipe IPC untuk menerima burst klik kanan Windows Explorer
+        let ipc_tx = app.bg_tx.clone();
+        let ipc_ctx = cc.egui_ctx.clone();
+        spawn_ipc_server(DEFAULT_IPC_PIPE_NAME.to_owned(), move |cmd| {
+            let _ = ipc_tx.send(BgEvent::ShellCommandReceived(cmd));
+            ipc_ctx.request_repaint();
+        });
+
         app.check_hot_disk_warnings();
         app.start_background_scan(&cc.egui_ctx, false);
         if app.config.auto_check_updates {
             app.start_update_check(&cc.egui_ctx, false);
+        }
+        if !matches!(initial_cmd, CliLaunchCommand::Normal) {
+            app.handle_shell_command(&cc.egui_ctx, initial_cmd);
         }
         app
     }
@@ -627,10 +673,18 @@ impl RapiDiskApp {
         });
     }
 
+    fn active_previewable_files(&self) -> Vec<PathBuf> {
+        match self.active_tab {
+            NavTab::Analyzer => self.analyzer.current_previewable_files(),
+            NavTab::Duplicates => self.duplicates.current_previewable_files(),
+            _ => Vec::new(),
+        }
+    }
+
     fn preview_position_info(&self) -> Option<(usize, usize)> {
         let sel = self.preview.selected_path.as_ref()?;
         let sel_norm = normalize_windows_path(sel);
-        let list = self.analyzer.current_previewable_files();
+        let list = self.active_previewable_files();
         let pos = list
             .iter()
             .position(|p| normalize_windows_path(p) == sel_norm)?;
@@ -638,7 +692,7 @@ impl RapiDiskApp {
     }
 
     fn navigate_preview(&mut self, ctx: &egui::Context, delta: isize) {
-        let list = self.analyzer.current_previewable_files();
+        let list = self.active_previewable_files();
         if list.len() <= 1 {
             return;
         }
@@ -655,9 +709,16 @@ impl RapiDiskApp {
         let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
         let next_path = list[next_idx].clone();
         let next_norm = normalize_windows_path(&next_path);
-        if let Some(row_idx) = self.analyzer.find_visible_row_by_norm(&next_norm) {
-            self.analyzer.focused_row = Some(row_idx);
-            self.analyzer.scroll_to_focused = true;
+        if self.active_tab == NavTab::Analyzer {
+            if let Some(row_idx) = self.analyzer.find_visible_row_by_norm(&next_norm) {
+                self.analyzer.focused_row = Some(row_idx);
+                self.analyzer.scroll_to_focused = true;
+            }
+        } else if self.active_tab == NavTab::Duplicates {
+            if let Some(row_idx) = self.duplicates.find_visible_row_by_norm(&next_norm) {
+                self.duplicates.focused_row = Some(row_idx);
+                self.duplicates.scroll_to_focused = true;
+            }
         }
         self.open_file_preview(ctx, next_path);
     }
@@ -686,7 +747,14 @@ impl RapiDiskApp {
                 }
             }
             PreviewAction::RequestDelete(item) => {
-                self.analyzer.pending_delete = Some(vec![item]);
+                if self.active_tab == NavTab::Duplicates {
+                    let norm = normalize_windows_path(&item.path);
+                    self.duplicates.selected_paths.insert(norm);
+                    self.duplicates.confirm_danger_checked = false;
+                    self.duplicates.confirm_modal_open = true;
+                } else {
+                    self.analyzer.pending_delete = Some(vec![item]);
+                }
             }
         }
     }
@@ -1356,6 +1424,306 @@ impl RapiDiskApp {
                     }
                     self.check_hot_disk_warnings();
                 }
+                BgEvent::DuplicateScanFinished { result } => {
+                    self.duplicates.is_scanning = false;
+                    self.duplicates.active_progress = None;
+                    let groups = result.groups.len();
+                    let wasted = result.total_wasted_bytes;
+                    let elapsed = result.elapsed_secs;
+                    let cancelled = result.was_cancelled;
+                    self.duplicates.result = Some(result);
+                    self.duplicates.selected_paths.clear();
+                    self.duplicates.focused_row = None;
+                    self.duplicates.display_group_limit = 50;
+
+                    if cancelled {
+                        self.toasts.warning(
+                            "Analisa Duplikat Dibatalkan",
+                            Some("Pemindaian dihentikan sebelum selesai.".to_owned()),
+                        );
+                    } else if groups == 0 {
+                        self.toasts.success(
+                            "Tidak Ada File Duplikat",
+                            Some(format!("Selesai diperiksa dalam {elapsed:.2} dtk.")),
+                        );
+                    } else {
+                        self.toasts.info(
+                            format!("{groups} Grup Duplikat Ditemukan"),
+                            Some(format!(
+                                "Potensi hemat {} dalam {elapsed:.2} dtk.",
+                                format_bytes(wasted)
+                            )),
+                        );
+                    }
+                }
+                BgEvent::DuplicateDeleteFinished { report } => {
+                    self.duplicates.is_deleting = false;
+                    let ok_count = report.deleted_paths.len();
+                    let fail_count = report.failed.len();
+
+                    if ok_count > 0 {
+                        let deleted_norms: HashSet<String> = report
+                            .deleted_paths
+                            .iter()
+                            .map(|p| normalize_windows_path(p))
+                            .collect();
+
+                        if let Some(prev) = &self.preview.selected_path {
+                            if deleted_norms.contains(&normalize_windows_path(prev)) {
+                                self.preview.close();
+                            }
+                        }
+
+                        if let Some(res) = &mut self.duplicates.result {
+                            res.remove_deleted_paths(&deleted_norms);
+                        }
+                        self.duplicates
+                            .selected_paths
+                            .retain(|p| !deleted_norms.contains(p));
+                        self.duplicates.clamp_focus();
+
+                        let mode_lbl = report.mode.label();
+                        let mut details: Vec<String> = report
+                            .deleted_paths
+                            .iter()
+                            .take(6)
+                            .map(|p| p.display().to_string())
+                            .collect();
+                        if ok_count > 6 {
+                            details.push(format!("... dan {} file lainnya", ok_count - 6));
+                        }
+                        for (p, err) in report.failed.iter().take(4) {
+                            details.push(format!("Gagal ({}): {err}", p.display()));
+                        }
+
+                        self.record_history(
+                            HistoryKind::DuplicateDelete,
+                            format!("Hapus {ok_count} File Duplikat ({mode_lbl})"),
+                            format!(
+                                "{} dibebaskan • {} gagal/terkunci",
+                                format_bytes(report.reclaimed_bytes),
+                                fail_count
+                            ),
+                            report.reclaimed_bytes,
+                            ok_count as u64,
+                            fail_count as u64,
+                            details,
+                        );
+
+                        if fail_count == 0 {
+                            self.toasts.success(
+                                "File Duplikat Dibersihkan",
+                                Some(format!(
+                                    "{ok_count} file ({}) berhasil melalui {mode_lbl}.",
+                                    format_bytes(report.reclaimed_bytes)
+                                )),
+                            );
+                        } else {
+                            self.toasts.warning(
+                                "Sebagian Duplikat Dibersihkan",
+                                Some(format!(
+                                    "{ok_count} file ({}) berhasil • {fail_count} gagal/terkunci.",
+                                    format_bytes(report.reclaimed_bytes)
+                                )),
+                            );
+                        }
+                        self.start_background_scan(ctx, false);
+                    } else if fail_count > 0 {
+                        let first = &report.failed[0];
+                        self.toasts.error(
+                            "Gagal Menghapus File Duplikat",
+                            Some(format!("{} — {}", first.0.display(), first.1)),
+                        );
+                    }
+                }
+                BgEvent::ShellCommandReceived(cmd) => {
+                    self.handle_shell_command(ctx, cmd);
+                }
+            }
+        }
+    }
+
+    fn handle_shell_command(&mut self, ctx: &egui::Context, cmd: CliLaunchCommand) {
+        // Bawa jendela RapiDisk ke depan & kembalikan dari minimize
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+
+        let is_move = matches!(cmd, CliLaunchCommand::FastMove(_));
+        match cmd {
+            CliLaunchCommand::Normal
+            | CliLaunchCommand::InstallShellSilent
+            | CliLaunchCommand::UninstallShellSilent => {}
+            CliLaunchCommand::FastCopy(paths) | CliLaunchCommand::FastMove(paths) => {
+                let op = if is_move {
+                    CopyOperation::Move
+                } else {
+                    CopyOperation::Copy
+                };
+                self.switch_tab(NavTab::FastCopy);
+                if self.fast_copy.is_running {
+                    self.toasts.warning(
+                        "Transfer Sedang Berjalan",
+                        Some(
+                            "Selesaikan atau batalkan transfer Salin Cepat aktif sebelum menambahkan antrean baru."
+                                .to_owned(),
+                        ),
+                    );
+                    return;
+                }
+                // Gabungkan burst multi-file dari Explorer (dalam 1,5 dtk) ke antrean yang sama
+                let in_burst = self
+                    .last_shell_batch_at
+                    .map(|t| t.elapsed() < Duration::from_millis(1500))
+                    .unwrap_or(false)
+                    && self.fast_copy.operation == op;
+                if !in_burst {
+                    self.fast_copy.sources.clear();
+                    self.fast_copy.focused_source_row = None;
+                }
+                self.fast_copy.operation = op;
+                let added = self.fast_copy.add_sources(paths);
+                self.last_shell_batch_at = Some(Instant::now());
+
+                if !in_burst && added > 0 {
+                    let op_lbl = op.label();
+                    self.toasts.info(
+                        format!("Siap {op_lbl} Cepat dari Explorer"),
+                        Some("Pilih folder tujuan di Tab Salin Cepat lalu klik Mulai.".to_owned()),
+                    );
+                }
+            }
+            CliLaunchCommand::FastPaste(dest_dir) => {
+                self.switch_tab(NavTab::FastCopy);
+                if self.fast_copy.is_running {
+                    self.toasts.warning(
+                        "Transfer Sedang Berjalan",
+                        Some(
+                            "Selesaikan atau batalkan transfer aktif sebelum menempel file baru."
+                                .to_owned(),
+                        ),
+                    );
+                    return;
+                }
+                self.fast_copy.dest_input = dest_dir.display().to_string();
+                match read_clipboard_files() {
+                    Ok((paths, op)) if !paths.is_empty() => {
+                        self.fast_copy.sources.clear();
+                        self.fast_copy.focused_source_row = None;
+                        self.fast_copy.operation = op;
+                        let added = self.fast_copy.add_sources(paths);
+                        if added > 0 {
+                            self.start_fast_copy(ctx, None);
+                        }
+                    }
+                    Ok(_) => {
+                        self.toasts.warning(
+                            "Clipboard Kosong",
+                            Some(
+                                "Salin file/folder di Windows Explorer dengan Ctrl+C atau Ctrl+X terlebih dahulu."
+                                    .to_owned(),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.toasts.error("Gagal Membaca Clipboard", Some(err));
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_duplicate_scan(&mut self, ctx: &egui::Context) {
+        if self.duplicates.is_busy() {
+            return;
+        }
+        if self.duplicates.roots.is_empty() {
+            self.toasts.warning(
+                "Belum Ada Lokasi Dipilih",
+                Some("Pilih minimal satu drive atau folder untuk dianalisa.".to_owned()),
+            );
+            return;
+        }
+
+        let cfg = DuplicateScanConfig {
+            roots: self.duplicates.roots.clone(),
+            min_size_bytes: self.duplicates.min_size_preset.bytes(),
+            category: self.duplicates.category,
+            skip_system_and_whitelist: self.duplicates.skip_system_and_whitelist,
+            skip_dev_folders: self.duplicates.skip_dev_folders,
+        };
+        let wl = self.config.whitelist_paths();
+        let progress = DuplicateScanProgress::new();
+        self.duplicates.is_scanning = true;
+        self.duplicates.active_progress = Some(progress.clone());
+        self.duplicates.selected_paths.clear();
+        self.duplicates.focused_row = None;
+        self.duplicates.display_group_limit = 50;
+        self.preview.close();
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = scan_duplicates(&cfg, &wl, progress);
+            let _ = tx.send(BgEvent::DuplicateScanFinished { result });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_duplicate_delete(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<(PathBuf, u64)>,
+        mode: DupDeleteMode,
+    ) {
+        if self.duplicates.is_busy() || items.is_empty() {
+            return;
+        }
+        self.duplicates.is_deleting = true;
+        let wl = self.config.whitelist_paths();
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = execute_duplicate_delete(&items, mode, &wl);
+            let _ = tx.send(BgEvent::DuplicateDeleteFinished { report });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn handle_duplicates_action(&mut self, ctx: &egui::Context, action: DuplicatesAction) {
+        match action {
+            DuplicatesAction::None => {}
+            DuplicatesAction::BrowseAddFolder => {
+                if let Some(dir) =
+                    elevation::browse_folder_dialog("Pilih Folder untuk Analisa File Duplikat")
+                {
+                    let added = self.duplicates.add_roots(vec![dir]);
+                    if added > 0 {
+                        self.toasts.info(
+                            "Folder Ditambahkan",
+                            Some("Folder masuk ke daftar target analisa duplikat.".to_owned()),
+                        );
+                    }
+                }
+            }
+            DuplicatesAction::StartScan => {
+                self.start_duplicate_scan(ctx);
+            }
+            DuplicatesAction::CancelScan => {
+                if let Some(prog) = &self.duplicates.active_progress {
+                    prog.cancel();
+                }
+            }
+            DuplicatesAction::SelectPreviewFile(path) => {
+                self.open_file_preview(ctx, path);
+            }
+            DuplicatesAction::SelectInExplorer(path) => {
+                if let Err(err) = open_select_in_explorer(&path) {
+                    self.toasts.error("Gagal Membuka Explorer", Some(err));
+                }
+            }
+            DuplicatesAction::RequestDelete => {
+                self.duplicates.confirm_danger_checked = false;
+                self.duplicates.confirm_modal_open = true;
             }
         }
     }
@@ -1616,6 +1984,43 @@ impl RapiDiskApp {
                     self.toasts.error("Gagal Membuka Folder Tujuan", Some(err));
                 }
             }
+            FastCopyAction::InstallExplorerMenu => match std::env::current_exe() {
+                Ok(exe) => match install_explorer_menu(&exe) {
+                    Ok(()) => {
+                        self.fast_copy.explorer_menu_status = query_explorer_menu_status();
+                        self.toasts.success(
+                            "Integrasi Explorer Aktif",
+                            Some(
+                                "Submenu RapiDisk ditambahkan ke klik kanan Explorer (Win 11: Shift+Klik Kanan / Show more options)."
+                                    .to_owned(),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .error("Gagal Memasang Integrasi Explorer", Some(err));
+                    }
+                },
+                Err(err) => {
+                    self.toasts.error(
+                        "Gagal Menemukan Lokasi rapidisk.exe",
+                        Some(err.to_string()),
+                    );
+                }
+            },
+            FastCopyAction::UninstallExplorerMenu => match uninstall_explorer_menu() {
+                Ok(()) => {
+                    self.fast_copy.explorer_menu_status = query_explorer_menu_status();
+                    self.toasts.info(
+                        "Integrasi Explorer Dihapus",
+                        Some("Submenu RapiDisk telah dihapus bersih dari menu klik kanan Explorer.".to_owned()),
+                    );
+                }
+                Err(err) => {
+                    self.toasts
+                        .error("Gagal Menghapus Integrasi Explorer", Some(err));
+                }
+            },
         }
     }
 
@@ -1777,6 +2182,11 @@ impl RapiDiskApp {
                     )),
                 );
             }
+            AnalyzerAction::FindDuplicatesInFolder(path) => {
+                self.duplicates.roots = vec![path];
+                self.switch_tab(NavTab::Duplicates);
+                self.start_duplicate_scan(ctx);
+            }
         }
     }
 
@@ -1922,6 +2332,7 @@ impl RapiDiskApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        self.pending_page_scroll_y = 0.0;
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -1940,6 +2351,7 @@ impl RapiDiskApp {
             num4,
             num5,
             num6,
+            num7,
             key_a,
             up,
             down,
@@ -1947,6 +2359,8 @@ impl RapiDiskApp {
             right,
             home,
             end,
+            page_up,
+            page_down,
             space,
             enter,
             backspace,
@@ -1971,6 +2385,7 @@ impl RapiDiskApp {
                 i.key_pressed(egui::Key::Num4),
                 i.key_pressed(egui::Key::Num5),
                 i.key_pressed(egui::Key::Num6),
+                i.key_pressed(egui::Key::Num7),
                 i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
@@ -1978,6 +2393,8 @@ impl RapiDiskApp {
                 i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::Home),
                 i.key_pressed(egui::Key::End),
+                i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::PageDown),
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::Backspace),
@@ -1998,6 +2415,7 @@ impl RapiDiskApp {
             || self.analyzer.pending_delete.is_some()
             || self.active_report.is_some()
             || self.update_ui.modal_open
+            || self.duplicates.confirm_modal_open
         {
             return;
         }
@@ -2008,7 +2426,7 @@ impl RapiDiskApp {
             return;
         }
 
-        // 4. Pintasan Global: Ctrl + 1..6 -> Pindah Tab
+        // 4. Pintasan Global: Ctrl + 1..7 -> Pindah Tab
         if cmd && !shift && !alt {
             if num1 {
                 self.switch_tab(NavTab::Dashboard);
@@ -2020,12 +2438,15 @@ impl RapiDiskApp {
                 self.switch_tab(NavTab::Analyzer);
                 return;
             } else if num4 {
-                self.switch_tab(NavTab::FastCopy);
+                self.switch_tab(NavTab::Duplicates);
                 return;
             } else if num5 {
-                self.switch_tab(NavTab::Maintenance);
+                self.switch_tab(NavTab::FastCopy);
                 return;
             } else if num6 {
+                self.switch_tab(NavTab::Maintenance);
+                return;
+            } else if num7 {
                 self.switch_tab(NavTab::History);
                 return;
             }
@@ -2048,8 +2469,356 @@ impl RapiDiskApp {
                         self.start_analyzer_scan(ctx, p);
                     }
                 }
+            } else if self.active_tab == NavTab::Duplicates {
+                if !self.duplicates.is_busy() && !self.duplicates.roots.is_empty() {
+                    self.start_duplicate_scan(ctx);
+                }
             } else {
                 self.start_background_scan(ctx, true);
+            }
+            return;
+        }
+
+        // 5b. Scroll halaman cepat PageUp / PageDown di semua tab
+        if (page_up || page_down) && !cmd && !alt && !self.preview.lightbox_open {
+            self.pending_page_scroll_y += if page_up { 340.0 } else { -340.0 };
+            return;
+        }
+
+        // 6. Pintasan Lengkap pada Tab File Duplikat (↑/↓, Shift+↑/↓, Home/End, Space, Ctrl+A, Enter, Delete, ←/→, Esc)
+        if self.active_tab == NavTab::Duplicates {
+            if self.preview.lightbox_open {
+                if esc {
+                    self.preview.lightbox_open = false;
+                } else if left {
+                    self.navigate_preview(ctx, -1);
+                } else if right {
+                    self.navigate_preview(ctx, 1);
+                }
+                return;
+            }
+
+            // Ctrl + A -> Smart Select aman (sisakan 1 asli per grup) / Batal Pilih Semua
+            if cmd && !shift && !alt && key_a {
+                if !self.duplicates.is_busy() {
+                    self.duplicates.toggle_select_all_safe();
+                }
+                return;
+            }
+
+            // Navigasi baris: Up / Down / Home / End (+ Shift rentang + Auto-Scroll + Live Preview)
+            if (up || down || home || end) && !cmd && !alt {
+                let total = self.duplicates.visible_row_count();
+                let next_idx = if home {
+                    (total > 0).then_some(0)
+                } else if end {
+                    (total > 0).then_some(total - 1)
+                } else if down {
+                    move_focus_row(self.duplicates.focused_row, 1, total)
+                } else {
+                    move_focus_row(self.duplicates.focused_row, -1, total)
+                };
+
+                if let Some(new_idx) = next_idx {
+                    if shift && (up || down) {
+                        let anchor = self
+                            .duplicates
+                            .last_selected_row
+                            .or(self.duplicates.focused_row)
+                            .unwrap_or(new_idx);
+                        self.duplicates.apply_shift_range_selection(anchor, new_idx);
+                    }
+                    self.duplicates.focused_row = Some(new_idx);
+                    self.duplicates.scroll_to_focused = true;
+
+                    // Live Preview otomatis saat panel Preview terbuka
+                    if self.preview.is_open {
+                        if let Some((path, norm, _)) = self.duplicates.visible_row_info(new_idx) {
+                            let is_same = self
+                                .preview
+                                .selected_path
+                                .as_ref()
+                                .map(|p| normalize_windows_path(p) == norm)
+                                .unwrap_or(false);
+                            if !is_same {
+                                self.open_file_preview(ctx, path);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Space -> Centang / batal centang file yang difokuskan (+ Shift rentang)
+            if space && !cmd && !alt {
+                if !self.duplicates.is_busy() {
+                    if let Some(idx) = self.duplicates.focused_row {
+                        ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                            i.consume_key(egui::Modifiers::SHIFT, egui::Key::Space);
+                        });
+                        if let Err(reason) = self.duplicates.toggle_row_selection(idx, shift) {
+                            self.toasts.warning("File Dilindungi", Some(reason));
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Enter -> Buka Preview (atau buka Lightbox bila file sudah dipratinjau)
+            if enter && !cmd && !alt {
+                if let Some(idx) = self.duplicates.focused_row {
+                    if let Some((path, norm, _)) = self.duplicates.visible_row_info(idx) {
+                        ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        });
+                        let already_previewed = self.preview.is_open
+                            && self
+                                .preview
+                                .selected_path
+                                .as_ref()
+                                .map(|p| normalize_windows_path(p) == norm)
+                                .unwrap_or(false);
+                        if already_previewed {
+                            self.preview.lightbox_open = true;
+                        } else {
+                            self.open_file_preview(ctx, path);
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Delete -> Buka Modal Konfirmasi Hapus (file terpilih, atau file yang difokuskan)
+            if delete && !cmd && !alt {
+                if !self.duplicates.is_busy() {
+                    if !self.duplicates.selected_paths.is_empty() {
+                        self.duplicates.confirm_danger_checked = false;
+                        self.duplicates.confirm_modal_open = true;
+                    } else if let Some(idx) = self.duplicates.focused_row {
+                        if let Some((_, norm, is_protected)) = self.duplicates.visible_row_info(idx)
+                        {
+                            if is_protected {
+                                self.toasts.warning(
+                                    "File Dilindungi",
+                                    Some(
+                                        "File ini dilindungi guardrail sistem atau Whitelist."
+                                            .to_owned(),
+                                    ),
+                                );
+                            } else {
+                                self.duplicates.selected_paths.insert(norm);
+                                self.duplicates.confirm_danger_checked = false;
+                                self.duplicates.confirm_modal_open = true;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Left / Right -> Navigasi file pratinjau sebelumnya / berikutnya
+            if (left || right) && !cmd && !alt && self.preview.is_open {
+                self.navigate_preview(ctx, if left { -1 } else { 1 });
+                return;
+            }
+
+            // Esc -> Bertingkat: Tutup Preview -> Batal Pilih -> Lepas Fokus
+            if esc {
+                if self.preview.is_open {
+                    self.preview.close();
+                } else if !self.duplicates.selected_paths.is_empty() {
+                    self.duplicates.clear_selection();
+                } else if self.duplicates.focused_row.is_some() {
+                    self.duplicates.focused_row = None;
+                }
+            }
+            return;
+        }
+
+        // 6B. Pintasan Tab Pembersih (↑/↓, Home/End, Space centang, Enter/←/→ expand, Ctrl+A, Esc)
+        if self.active_tab == NavTab::Cleaner {
+            let visible_ids = visible_cleaner_target_ids(
+                &self.targets,
+                self.is_admin,
+                self.cleaner_inputs.show_empty_targets,
+            );
+
+            if (up || down || home || end) && !cmd && !alt {
+                let curr_idx = self
+                    .cleaner_inputs
+                    .focused_target_id
+                    .as_deref()
+                    .and_then(|id| visible_ids.iter().position(|v| v == id));
+                let next_idx = if home {
+                    (!visible_ids.is_empty()).then_some(0)
+                } else if end {
+                    (!visible_ids.is_empty()).then_some(visible_ids.len() - 1)
+                } else if down {
+                    move_focus_row(curr_idx, 1, visible_ids.len())
+                } else {
+                    move_focus_row(curr_idx, -1, visible_ids.len())
+                };
+                if let Some(idx) = next_idx {
+                    self.cleaner_inputs.focused_target_id = Some(visible_ids[idx].clone());
+                    self.cleaner_inputs.scroll_to_focused = true;
+                }
+                return;
+            }
+
+            if space && !cmd && !alt && !self.is_scanning && !self.is_cleaning {
+                if let Some(fid) = self.cleaner_inputs.focused_target_id.clone() {
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    });
+                    if let Some(t) = self.targets.iter_mut().find(|t| t.id == fid) {
+                        if t.is_locked_for_user(self.is_admin) {
+                            self.toasts.warning(
+                                "Perlu Mode Admin",
+                                Some("Aktifkan Mode Admin di Sidebar untuk memilih target Sistem.".to_owned()),
+                            );
+                        } else if !t.is_empty_after_scan()
+                            || t.category == crate::core::cleaner::CleanerCategory::Custom
+                        {
+                            let next = !t.selected;
+                            t.set_all_selected(next);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (enter || left || right) && !cmd && !alt {
+                if let Some(fid) = self.cleaner_inputs.focused_target_id.clone() {
+                    if let Some(t) = self.targets.iter().find(|t| t.id == fid) {
+                        if !t.locations.is_empty() {
+                            if enter {
+                                ctx.memory_mut(|m| {
+                                    if let Some(id) = m.focused() {
+                                        m.surrender_focus(id);
+                                    }
+                                });
+                                ctx.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                                });
+                                if !self.cleaner_inputs.expanded_targets.remove(&fid) {
+                                    self.cleaner_inputs.expanded_targets.insert(fid);
+                                }
+                            } else if right {
+                                self.cleaner_inputs.expanded_targets.insert(fid);
+                            } else if left {
+                                self.cleaner_inputs.expanded_targets.remove(&fid);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if cmd && !shift && !alt && key_a && !self.is_scanning && !self.is_cleaning {
+                let any_unselected = self.targets.iter().any(|t| {
+                    visible_ids.contains(&t.id)
+                        && !t.is_locked_for_user(self.is_admin)
+                        && !t.is_empty_after_scan()
+                        && !t.selected
+                });
+                for t in &mut self.targets {
+                    if visible_ids.contains(&t.id)
+                        && !t.is_locked_for_user(self.is_admin)
+                        && !t.is_empty_after_scan()
+                    {
+                        t.set_all_selected(any_unselected);
+                    }
+                }
+                return;
+            }
+
+            if esc && self.cleaner_inputs.focused_target_id.is_some() {
+                self.cleaner_inputs.focused_target_id = None;
+            }
+            return;
+        }
+
+        // 6C. Pintasan Tab Salin Cepat (↑/↓ antrean sumber, Delete hapus dari antrean, Space Jeda/Lanjut)
+        if self.active_tab == NavTab::FastCopy {
+            if (up || down || home || end) && !cmd && !alt {
+                let total = self.fast_copy.sources.len();
+                if total > 0 {
+                    let next_idx = if home {
+                        Some(0)
+                    } else if end {
+                        Some(total - 1)
+                    } else if down {
+                        move_focus_row(self.fast_copy.focused_source_row, 1, total)
+                    } else {
+                        move_focus_row(self.fast_copy.focused_source_row, -1, total)
+                    };
+                    if let Some(idx) = next_idx {
+                        self.fast_copy.focused_source_row = Some(idx);
+                        self.fast_copy.scroll_to_focused = true;
+                    }
+                } else if up || down {
+                    self.pending_page_scroll_y += if up { 120.0 } else { -120.0 };
+                }
+                return;
+            }
+
+            if (delete || backspace) && !cmd && !alt && !self.fast_copy.is_running {
+                if let Some(idx) = self.fast_copy.focused_source_row {
+                    if idx < self.fast_copy.sources.len() {
+                        self.fast_copy.sources.remove(idx);
+                        self.fast_copy.clamp_focus();
+                    }
+                }
+                return;
+            }
+
+            if space && !cmd && !alt && self.fast_copy.is_running {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                });
+                if let Some(prog) = &self.fast_copy.active_progress {
+                    prog.set_paused(!prog.is_paused());
+                }
+                return;
+            }
+
+            if esc && self.fast_copy.focused_source_row.is_some() {
+                self.fast_copy.focused_source_row = None;
+            }
+            return;
+        }
+
+        // 6D. Scroll halaman halus via ↑/↓/Home/End pada Tab Dasbor, Pemeliharaan, & Riwayat
+        if matches!(
+            self.active_tab,
+            NavTab::Dashboard | NavTab::Maintenance | NavTab::History
+        ) {
+            if !cmd && !alt {
+                if up {
+                    self.pending_page_scroll_y += 120.0;
+                } else if down {
+                    self.pending_page_scroll_y -= 120.0;
+                } else if home {
+                    self.pending_page_scroll_y += 4000.0;
+                } else if end {
+                    self.pending_page_scroll_y -= 4000.0;
+                }
             }
             return;
         }
@@ -2281,6 +3050,8 @@ impl eframe::App for RapiDiskApp {
             cleanable_bytes: self.targets.iter().map(|t| t.size_bytes).sum(),
             is_busy: self.is_scanning || self.is_cleaning,
             is_analyzing: self.analyzer.is_scanning,
+            is_scanning_duplicates: self.duplicates.is_scanning,
+            duplicate_wasted_bytes: self.duplicates.wasted_bytes(),
             fast_copy_progress: self.fast_copy.progress_percent(),
             history_count: self.history_store.entries.len(),
             update_available_tag: self
@@ -2331,7 +3102,7 @@ impl eframe::App for RapiDiskApp {
         // Pintasan keyboard global & Analisis Disk (dengan prioritas modal dan guard TextEdit)
         self.handle_keyboard_shortcuts(ctx);
 
-        // 2. Sticky Bottom Action Bar (khusus Tab Pembersih)
+        // 2. Sticky Bottom Action Bar (Tab Pembersih & Tab File Duplikat)
         if self.active_tab == NavTab::Cleaner {
             let sticky_act = show_cleaner_sticky_bar(
                 ctx,
@@ -2342,15 +3113,19 @@ impl eframe::App for RapiDiskApp {
                 self.is_cleaning,
             );
             self.handle_cleaner_action(ctx, sticky_act);
+        } else if self.active_tab == NavTab::Duplicates {
+            let dup_sticky = show_duplicates_sticky_bar(ctx, &mut self.duplicates);
+            self.handle_duplicates_action(ctx, dup_sticky);
         }
 
-        // 2b. Panel Pratinjau Sisi Kanan / Inspector (khusus Tab Analisis Disk)
-        let preview_pos = if self.active_tab == NavTab::Analyzer && self.preview.is_open {
+        // 2b. Panel Pratinjau Sisi Kanan / Inspector (Tab Analisis Disk & File Duplikat)
+        let preview_tab_active = matches!(self.active_tab, NavTab::Analyzer | NavTab::Duplicates);
+        let preview_pos = if preview_tab_active && self.preview.is_open {
             self.preview_position_info()
         } else {
             None
         };
-        if self.active_tab == NavTab::Analyzer && self.preview.is_open {
+        if preview_tab_active && self.preview.is_open {
             let wl = self.config.whitelist_paths();
             let prev_act = show_preview_inspector_panel(ctx, &mut self.preview, preview_pos, &wl);
             self.handle_preview_action(ctx, prev_act);
@@ -2387,6 +3162,17 @@ impl eframe::App for RapiDiskApp {
                     Some(format!("{added} item masuk ke antrean Salin Cepat.")),
                 );
             }
+        } else if self.active_tab == NavTab::Duplicates
+            && !self.duplicates.is_busy()
+            && !dropped_paths.is_empty()
+        {
+            let added = self.duplicates.add_roots(dropped_paths);
+            if added > 0 {
+                self.toasts.info(
+                    "Folder Ditambahkan via Drag & Drop",
+                    Some(format!("{added} lokasi masuk ke target analisa duplikat.")),
+                );
+            }
         }
 
         // 3. Panel Konten Utama
@@ -2398,6 +3184,7 @@ impl eframe::App for RapiDiskApp {
             &self.config,
             &mut self.cleaner_inputs,
             &mut self.analyzer,
+            &mut self.duplicates,
             &mut self.fast_copy,
             &mut self.maintenance,
             &self.history_store,
@@ -2406,6 +3193,7 @@ impl eframe::App for RapiDiskApp {
             &self.update_ui,
             selected_preview_norm.as_deref(),
             is_dragging_files,
+            self.pending_page_scroll_y,
             self.is_admin,
             self.is_scanning,
             self.is_cleaning,
@@ -2439,6 +3227,9 @@ impl eframe::App for RapiDiskApp {
             }
             MainContentAction::Analyzer(an_act) => {
                 self.handle_analyzer_action(ctx, an_act);
+            }
+            MainContentAction::Duplicates(dup_act) => {
+                self.handle_duplicates_action(ctx, dup_act);
             }
             MainContentAction::FastCopy(fc_act) => {
                 self.handle_fast_copy_action(ctx, fc_act);
@@ -2479,10 +3270,15 @@ impl eframe::App for RapiDiskApp {
             }
         }
 
-        // 6b. Modal Lightbox Pratinjau Ukuran Penuh
-        if self.active_tab == NavTab::Analyzer && self.preview.lightbox_open {
+        // 6b. Modal Lightbox Pratinjau Ukuran Penuh (Analisis Disk & File Duplikat)
+        if preview_tab_active && self.preview.lightbox_open {
             let lb_act = show_preview_lightbox_modal(ctx, &mut self.preview, preview_pos);
             self.handle_preview_action(ctx, lb_act);
+        }
+
+        // 6e. Modal Konfirmasi Hapus File Duplikat (Recycle Bin / Permanen / Grup Penuh)
+        if let Some((items, mode)) = show_duplicates_confirm_modal(ctx, &mut self.duplicates) {
+            self.start_duplicate_delete(ctx, items, mode);
         }
 
         // 6c. Modal Panduan Pintasan Keyboard (? / F1)

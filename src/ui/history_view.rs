@@ -277,6 +277,7 @@ fn kind_color(kind: HistoryKind) -> Color32 {
         HistoryKind::CleanRecycleBin => STATUS_EMERALD,
         HistoryKind::CleanPermanent => STATUS_ROSE,
         HistoryKind::AnalyzerDelete => STATUS_AMBER,
+        HistoryKind::DuplicateDelete => Color32::from_rgb(0xFB, 0x92, 0x3C),
         HistoryKind::Relocate => Color32::from_rgb(0x81, 0x8C, 0xF8),
         HistoryKind::Maintenance => ACCENT_CYAN,
         HistoryKind::FastCopy => Color32::from_rgb(0x38, 0xBD, 0xF8),

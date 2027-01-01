@@ -13,17 +13,19 @@ pub enum HistoryKind {
     CleanRecycleBin,
     CleanPermanent,
     AnalyzerDelete,
+    DuplicateDelete,
     Relocate,
     Maintenance,
     FastCopy,
 }
 
 impl HistoryKind {
-    pub const ALL: [HistoryKind; 7] = [
+    pub const ALL: [HistoryKind; 8] = [
         HistoryKind::DryRun,
         HistoryKind::CleanRecycleBin,
         HistoryKind::CleanPermanent,
         HistoryKind::AnalyzerDelete,
+        HistoryKind::DuplicateDelete,
         HistoryKind::Relocate,
         HistoryKind::Maintenance,
         HistoryKind::FastCopy,
@@ -35,6 +37,7 @@ impl HistoryKind {
             HistoryKind::CleanRecycleBin => "Recycle Bin",
             HistoryKind::CleanPermanent => "Permanen",
             HistoryKind::AnalyzerDelete => "Hapus Analyzer",
+            HistoryKind::DuplicateDelete => "Hapus Duplikat",
             HistoryKind::Relocate => "Relokasi",
             HistoryKind::Maintenance => "Pemeliharaan",
             HistoryKind::FastCopy => "Salin Cepat",
@@ -48,6 +51,7 @@ impl HistoryKind {
             HistoryKind::CleanRecycleBin
                 | HistoryKind::CleanPermanent
                 | HistoryKind::AnalyzerDelete
+                | HistoryKind::DuplicateDelete
                 | HistoryKind::Relocate
                 | HistoryKind::Maintenance
         )

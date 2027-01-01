@@ -7,6 +7,7 @@ use crate::core::updater::current_app_version;
 use crate::ui::analyzer_view::{show_analyzer_view, AnalyzerAction, AnalyzerState};
 use crate::ui::cleaner_view::{show_cleaner_content, CleanerAction, CleanerUiInputs};
 use crate::ui::dashboard::{show_dashboard, DashboardAction, DashboardAnimState};
+use crate::ui::duplicates_view::{show_duplicates_view, DuplicatesAction, DuplicatesUiState};
 use crate::ui::fast_copy_view::{show_fast_copy_view, FastCopyAction, FastCopyUiState};
 use crate::ui::history_view::{show_history_view, HistoryAction, HistoryUiState};
 use crate::ui::maintenance_view::{
@@ -23,6 +24,7 @@ pub enum MainContentAction {
     Dashboard(DashboardAction),
     Cleaner(CleanerAction),
     Analyzer(AnalyzerAction),
+    Duplicates(DuplicatesAction),
     FastCopy(FastCopyAction),
     Maintenance(MaintenanceAction),
     History(HistoryAction),
@@ -38,6 +40,7 @@ pub fn show_main_content(
     config: &RapiDiskConfig,
     cleaner_inputs: &mut CleanerUiInputs,
     analyzer: &mut AnalyzerState,
+    duplicates: &mut DuplicatesUiState,
     fast_copy: &mut FastCopyUiState,
     maintenance: &mut MaintenanceUiState,
     history_store: &HistoryStore,
@@ -46,6 +49,7 @@ pub fn show_main_content(
     update_ui: &UpdateUiState,
     selected_preview_norm: Option<&str>,
     is_dragging_files: bool,
+    page_scroll_delta_y: f32,
     is_admin: bool,
     is_scanning: bool,
     is_cleaning: bool,
@@ -81,6 +85,7 @@ pub fn show_main_content(
                         NavTab::Dashboard => (ver_pill.as_str(), STATUS_EMERALD),
                         NavTab::Cleaner => ("4 Grup Terkurasi", STATUS_EMERALD),
                         NavTab::Analyzer => ("Treemap & Preview", STATUS_EMERALD),
+                        NavTab::Duplicates => ("SHA-256 3-Tahap", ACCENT_CYAN),
                         NavTab::FastCopy => ("Pipeline 8 MB", ACCENT_CYAN),
                         NavTab::Maintenance => ("DISM & Relokasi", ACCENT_CYAN),
                         NavTab::History => ("history.json", ACCENT_CYAN),
@@ -102,7 +107,11 @@ pub fn show_main_content(
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| match active_tab {
+                .show(ui, |ui| {
+                    if page_scroll_delta_y.abs() > 0.1 {
+                        ui.scroll_with_delta(egui::vec2(0.0, page_scroll_delta_y));
+                    }
+                    match active_tab {
                     NavTab::Dashboard => {
                         let act = show_dashboard(
                             ui,
@@ -143,6 +152,18 @@ pub fn show_main_content(
                             out = MainContentAction::Analyzer(act);
                         }
                     }
+                    NavTab::Duplicates => {
+                        let act = show_duplicates_view(
+                            ui,
+                            duplicates,
+                            drives,
+                            selected_preview_norm,
+                            is_dragging_files,
+                        );
+                        if !matches!(act, DuplicatesAction::None) {
+                            out = MainContentAction::Duplicates(act);
+                        }
+                    }
                     NavTab::FastCopy => {
                         let act = show_fast_copy_view(ui, fast_copy, drives, is_dragging_files);
                         if !matches!(act, FastCopyAction::None) {
@@ -160,6 +181,7 @@ pub fn show_main_content(
                         if !matches!(act, HistoryAction::None) {
                             out = MainContentAction::History(act);
                         }
+                    }
                     }
                 });
         });

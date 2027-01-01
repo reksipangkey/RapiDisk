@@ -24,6 +24,8 @@ pub struct SidebarBadges {
     pub cleanable_bytes: u64,
     pub is_busy: bool,
     pub is_analyzing: bool,
+    pub is_scanning_duplicates: bool,
+    pub duplicate_wasted_bytes: u64,
     pub fast_copy_progress: Option<u8>,
     pub history_count: usize,
     pub update_available_tag: Option<String>,
@@ -318,6 +320,18 @@ fn dynamic_badge(tab: NavTab, badges: &SidebarBadges) -> Option<(String, Color32
         NavTab::Analyzer => {
             if badges.is_analyzing {
                 Some(("Scan...".to_owned(), ACCENT_CYAN))
+            } else {
+                None
+            }
+        }
+        NavTab::Duplicates => {
+            if badges.is_scanning_duplicates {
+                Some(("Scan...".to_owned(), ACCENT_CYAN))
+            } else if badges.duplicate_wasted_bytes > 0 {
+                Some((
+                    format_bytes_compact(badges.duplicate_wasted_bytes),
+                    STATUS_AMBER,
+                ))
             } else {
                 None
             }
