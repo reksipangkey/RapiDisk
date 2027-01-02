@@ -219,17 +219,90 @@ pub fn format_duration_secs(total_secs: u64) -> String {
     }
 }
 
-/// Memformat `SystemTime` menjadi string tanggal `YYYY-MM-DD HH:MM` (UTC+0/lokal sederhana tanpa crate waktu).
-pub fn format_system_time(st: SystemTime) -> String {
-    let Ok(dur) = st.duration_since(UNIX_EPOCH) else {
-        return "-".to_owned();
+/// Mengonversi `SystemTime` menjadi komponen waktu lokal `(year, month, day, hour, minute, second)`
+/// menggunakan Win32 `SystemTimeToTzSpecificLocalTime` (mengikuti zona waktu Windows pengguna).
+#[cfg(windows)]
+fn system_time_to_local_parts(st: SystemTime) -> Option<(u16, u16, u16, u16, u16, u16)> {
+    const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinSystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(lp_file_time: *const FileTime, lp_system_time: *mut WinSystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            lp_time_zone_information: *const std::ffi::c_void,
+            lp_universal_time: *const WinSystemTime,
+            lp_local_time: *mut WinSystemTime,
+        ) -> i32;
+    }
+
+    let dur = st.duration_since(UNIX_EPOCH).ok()?;
+    let ticks = dur
+        .as_secs()
+        .checked_add(WINDOWS_EPOCH_DIFF_SECS)?
+        .checked_mul(10_000_000)?;
+    let ft = FileTime {
+        dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
     };
-    // Gunakan konversi tanggal sipil (Howard Hinnant algorithm) dari epoch detik
+
+    let mut utc_st: WinSystemTime = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToSystemTime(&ft, &mut utc_st) } == 0 {
+        return None;
+    }
+    let mut local_st: WinSystemTime = unsafe { std::mem::zeroed() };
+    if unsafe {
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st)
+    } == 0
+    {
+        return Some((
+            utc_st.w_year,
+            utc_st.w_month,
+            utc_st.w_day,
+            utc_st.w_hour,
+            utc_st.w_minute,
+            utc_st.w_second,
+        ));
+    }
+
+    Some((
+        local_st.w_year,
+        local_st.w_month,
+        local_st.w_day,
+        local_st.w_hour,
+        local_st.w_minute,
+        local_st.w_second,
+    ))
+}
+
+#[cfg(not(windows))]
+fn system_time_to_local_parts(st: SystemTime) -> Option<(u16, u16, u16, u16, u16, u16)> {
+    let dur = st.duration_since(UNIX_EPOCH).ok()?;
     let total_secs = dur.as_secs() as i64;
     let days = total_secs.div_euclid(86_400);
     let secs_of_day = total_secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
+    let hour = (secs_of_day / 3600) as u16;
+    let minute = ((secs_of_day % 3600) / 60) as u16;
+    let second = (secs_of_day % 60) as u16;
 
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -238,11 +311,35 @@ pub fn format_system_time(st: SystemTime) -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    let year = (if m <= 2 { y + 1 } else { y }) as u16;
 
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+    Some((year, m, d, hour, minute, second))
+}
+
+/// Memformat `SystemTime` menjadi string tanggal lokal `YYYY-MM-DD HH:MM`.
+pub fn format_system_time(st: SystemTime) -> String {
+    let Some((year, m, d, hour, minute, _)) = system_time_to_local_parts(st) else {
+        return "-".to_owned();
+    };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+/// Memformat `SystemTime` menjadi string tanggal lokal presisi detik `YYYY-MM-DD HH:MM:SS`.
+pub fn format_local_datetime_with_secs(st: SystemTime) -> String {
+    let Some((year, m, d, hour, minute, second)) = system_time_to_local_parts(st) else {
+        return "-".to_owned();
+    };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// Memformat `SystemTime` menjadi jam lokal ringkas `HH:MM:SS` (untuk sumbu grafik & puncak suhu).
+pub fn format_local_clock(st: SystemTime) -> String {
+    let Some((_, _, _, hour, minute, second)) = system_time_to_local_parts(st) else {
+        return "-".to_owned();
+    };
+    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
 #[cfg(test)]

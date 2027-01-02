@@ -1,6 +1,8 @@
 use crate::core::cleaner::{
-    build_all_targets, empty_recycle_bin, execute_clean, query_recycle_bin, scan_targets,
-    CleanMode, CleanReport, CleanTarget, CleanerCategory, DeletePreference, TargetScanOutcome,
+    build_all_targets, empty_recycle_bin_with_progress, execute_clean_with_progress,
+    query_recycle_bin, scan_targets_with_progress, CleanMode, CleanReport, CleanTarget,
+    CleanerCategory, CleanerProgress, CleanerProgressKind, DeletePreference, RecycleBinProgress,
+    TargetScanOutcome,
 };
 use crate::core::config::{config_dir, load_config, save_config, RapiDiskConfig};
 use crate::core::disk_temp::{
@@ -66,7 +68,7 @@ use crate::ui::shortcuts::{
     move_focus_row, resolve_analyzer_delete_targets, show_shortcuts_modal,
 };
 use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarBadges};
-use crate::ui::theme::{apply_theme, setup_fonts};
+use crate::ui::theme::{apply_theme, setup_fonts, ACCENT_CYAN, STATUS_EMERALD, STATUS_ROSE};
 use crate::ui::toast::ToastManager;
 use crate::ui::update_modal::{show_update_modal, UpdateAction, UpdateUiState};
 use crate::ui::views::{show_main_content, MainContentAction};
@@ -167,9 +169,17 @@ enum BgEvent {
         outcomes: Vec<TargetScanOutcome>,
         recycle_bin: (u64, u64),
         notify_toast: bool,
+        cancelled: bool,
     },
     CleanFinished {
         report: CleanReport,
+    },
+    RecycleBinEmptied {
+        initial_bytes: u64,
+        initial_items: u64,
+        remaining_bytes: u64,
+        remaining_items: u64,
+        result: Result<(), String>,
     },
     AnalyzerFinished {
         mode: AnalyzerScanMode,
@@ -226,6 +236,7 @@ pub struct RapiDiskApp {
     confirm_permanent_checked: bool,
     is_scanning: bool,
     is_cleaning: bool,
+    cleaner_progress: Option<CleanerProgress>,
     active_report: Option<CleanReport>,
     analyzer: AnalyzerState,
     duplicates: DuplicatesUiState,
@@ -303,6 +314,7 @@ impl RapiDiskApp {
             confirm_permanent_checked: false,
             is_scanning: false,
             is_cleaning: false,
+            cleaner_progress: None,
             active_report: None,
             analyzer,
             duplicates: DuplicatesUiState::default(),
@@ -423,6 +435,9 @@ impl RapiDiskApp {
             return;
         }
         self.is_scanning = true;
+        let progress = CleanerProgress::new(CleanerProgressKind::Scan, self.targets.len(), 0, 0);
+        self.cleaner_progress = Some(progress.clone());
+
         let config_snapshot = self.config.clone();
         let whitelist_snapshot = self.config.whitelist_paths();
         let tx = self.bg_tx.clone();
@@ -431,7 +446,8 @@ impl RapiDiskApp {
         std::thread::spawn(move || {
             let drives = list_drives();
             let discovered = build_all_targets(&config_snapshot);
-            let outcomes = scan_targets(&discovered, &whitelist_snapshot);
+            let (outcomes, cancelled) =
+                scan_targets_with_progress(&discovered, &whitelist_snapshot, Some(&progress));
             let recycle_bin = query_recycle_bin();
             let _ = tx.send(BgEvent::ScanFinished {
                 drives,
@@ -439,6 +455,7 @@ impl RapiDiskApp {
                 outcomes,
                 recycle_bin,
                 notify_toast,
+                cancelled,
             });
             repaint_ctx.request_repaint();
         });
@@ -448,11 +465,12 @@ impl RapiDiskApp {
         if self.is_scanning || self.is_cleaning {
             return;
         }
-        let selected_count = self
+        let selected_targets: Vec<&CleanTarget> = self
             .targets
             .iter()
             .filter(|t| t.selected && !t.is_locked_for_user(self.is_admin))
-            .count();
+            .collect();
+        let selected_count = selected_targets.len();
         if selected_count == 0 {
             self.toasts.warning(
                 "Belum Ada Target Dipilih",
@@ -461,7 +479,18 @@ impl RapiDiskApp {
             return;
         }
 
+        let est_files: u64 = selected_targets.iter().map(|t| t.selected_files()).sum();
+        let est_bytes: u64 = selected_targets.iter().map(|t| t.selected_bytes()).sum();
+
         self.is_cleaning = true;
+        let progress = CleanerProgress::new(
+            CleanerProgressKind::from(mode),
+            selected_count,
+            est_files,
+            est_bytes,
+        );
+        self.cleaner_progress = Some(progress.clone());
+
         let targets_snapshot = self.targets.clone();
         let whitelist_snapshot = self.config.whitelist_paths();
         let is_admin = self.is_admin;
@@ -469,8 +498,48 @@ impl RapiDiskApp {
         let repaint_ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let report = execute_clean(&targets_snapshot, mode, &whitelist_snapshot, is_admin);
+            let report = execute_clean_with_progress(
+                &targets_snapshot,
+                mode,
+                &whitelist_snapshot,
+                is_admin,
+                Some(&progress),
+            );
             let _ = tx.send(BgEvent::CleanFinished { report });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_empty_recycle_bin(&mut self, ctx: &egui::Context) {
+        if self.maintenance.recycle_bin_progress.is_some() {
+            return;
+        }
+        let (initial_bytes, initial_items) = query_recycle_bin();
+        if initial_bytes == 0 && initial_items == 0 {
+            self.maintenance.recycle_bin_size = 0;
+            self.maintenance.recycle_bin_items = 0;
+            self.toasts.info(
+                "Recycle Bin Sudah Kosong",
+                Some("Tidak ada item di Recycle Bin untuk dikosongkan.".to_owned()),
+            );
+            return;
+        }
+
+        let progress = RecycleBinProgress::new(initial_bytes, initial_items);
+        self.maintenance.recycle_bin_progress = Some(progress.clone());
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = empty_recycle_bin_with_progress(Some(&progress), None);
+            let (remaining_bytes, remaining_items) = query_recycle_bin();
+            let _ = tx.send(BgEvent::RecycleBinEmptied {
+                initial_bytes,
+                initial_items,
+                remaining_bytes,
+                remaining_items,
+                result,
+            });
             repaint_ctx.request_repaint();
         });
     }
@@ -957,14 +1026,24 @@ impl RapiDiskApp {
                     outcomes,
                     recycle_bin,
                     notify_toast,
+                    cancelled,
                 } => {
                     self.is_scanning = false;
+                    self.cleaner_progress = None;
                     self.drives = drives;
                     self.last_temp_poll = Instant::now();
                     self.record_temp_samples_and_alerts(false);
                     self.check_hot_disk_warnings();
                     self.maintenance.recycle_bin_size = recycle_bin.0;
                     self.maintenance.recycle_bin_items = recycle_bin.1;
+
+                    if cancelled {
+                        self.toasts.info(
+                            "Pemindaian Dibatalkan",
+                            Some("Pemindaian target pembersih dihentikan oleh pengguna.".to_owned()),
+                        );
+                        continue;
+                    }
 
                     let prev_target_state: HashMap<String, (bool, bool)> = self
                         .targets
@@ -1051,12 +1130,18 @@ impl RapiDiskApp {
                 }
                 BgEvent::CleanFinished { report } => {
                     self.is_cleaning = false;
+                    self.cleaner_progress = None;
                     let hist_kind = match report.mode {
                         CleanMode::DryRun => HistoryKind::DryRun,
                         CleanMode::RecycleBin => HistoryKind::CleanRecycleBin,
                         CleanMode::Permanent => HistoryKind::CleanPermanent,
                     };
-                    let title = format!("{} ({} target)", report.mode.label(), report.targets_count);
+                    let cancel_suffix = if report.cancelled { " • Dibatalkan" } else { "" };
+                    let title = format!(
+                        "{} ({} target){cancel_suffix}",
+                        report.mode.label(),
+                        report.targets_count
+                    );
                     let summary = format!(
                         "{} berkas diproses • {} terkunci dilewati",
                         format_count(report.files_processed),
@@ -1079,47 +1164,123 @@ impl RapiDiskApp {
                         details,
                     );
 
-                    match report.mode {
-                        CleanMode::DryRun => {
-                            self.toasts.info(
-                                "Simulasi (Dry-Run) Selesai",
-                                Some(format!(
-                                    "Estimasi hemat {} ({} file, {} terkunci).",
-                                    format_bytes(report.reclaimed_bytes),
-                                    format_count(report.files_processed),
-                                    format_count(report.skipped_locked)
-                                )),
-                            );
-                        }
-                        CleanMode::RecycleBin | CleanMode::Permanent => {
-                            let dest = if report.mode == CleanMode::Permanent {
-                                "dihapus permanen"
+                    if report.cancelled {
+                        self.toasts.warning(
+                            if report.mode == CleanMode::DryRun {
+                                "Simulasi Dibatalkan"
                             } else {
-                                "dipindahkan ke Recycle Bin"
-                            };
-                            if report.skipped_locked > 0 {
-                                self.toasts.warning(
-                                    "Pembersihan Selesai (Sebagian Terkunci)",
+                                "Pembersihan Dibatalkan Sebagian"
+                            },
+                            Some(format!(
+                                "{} ({} file) sempat diproses sebelum dibatalkan.",
+                                format_bytes(report.reclaimed_bytes),
+                                format_count(report.files_processed)
+                            )),
+                        );
+                        if report.mode != CleanMode::DryRun
+                            && (report.files_processed > 0 || report.reclaimed_bytes > 0)
+                        {
+                            self.start_background_scan(ctx, false);
+                        }
+                    } else {
+                        match report.mode {
+                            CleanMode::DryRun => {
+                                self.toasts.info(
+                                    "Simulasi (Dry-Run) Selesai",
                                     Some(format!(
-                                        "{} {dest} • {} file terkunci dilewati.",
+                                        "Estimasi hemat {} ({} file, {} terkunci).",
                                         format_bytes(report.reclaimed_bytes),
+                                        format_count(report.files_processed),
                                         format_count(report.skipped_locked)
                                     )),
                                 );
-                            } else {
-                                self.toasts.success(
-                                    "Pembersihan Selesai",
-                                    Some(format!(
-                                        "{} ({} file) {dest}.",
-                                        format_bytes(report.reclaimed_bytes),
-                                        format_count(report.files_processed)
-                                    )),
-                                );
                             }
-                            self.start_background_scan(ctx, false);
+                            CleanMode::RecycleBin | CleanMode::Permanent => {
+                                let dest = if report.mode == CleanMode::Permanent {
+                                    "dihapus permanen"
+                                } else {
+                                    "dipindahkan ke Recycle Bin"
+                                };
+                                if report.skipped_locked > 0 {
+                                    self.toasts.warning(
+                                        "Pembersihan Selesai (Sebagian Terkunci)",
+                                        Some(format!(
+                                            "{} {dest} • {} file terkunci dilewati.",
+                                            format_bytes(report.reclaimed_bytes),
+                                            format_count(report.skipped_locked)
+                                        )),
+                                    );
+                                } else {
+                                    self.toasts.success(
+                                        "Pembersihan Selesai",
+                                        Some(format!(
+                                            "{} ({} file) {dest}.",
+                                            format_bytes(report.reclaimed_bytes),
+                                            format_count(report.files_processed)
+                                        )),
+                                    );
+                                }
+                                self.start_background_scan(ctx, false);
+                            }
                         }
                     }
                     self.active_report = Some(report);
+                }
+                BgEvent::RecycleBinEmptied {
+                    initial_bytes,
+                    initial_items,
+                    remaining_bytes,
+                    remaining_items,
+                    result,
+                } => {
+                    self.maintenance.recycle_bin_progress = None;
+                    self.maintenance.recycle_bin_size = remaining_bytes;
+                    self.maintenance.recycle_bin_items = remaining_items;
+                    let freed_bytes = initial_bytes.saturating_sub(remaining_bytes);
+                    let freed_items = initial_items.saturating_sub(remaining_items);
+                    match result {
+                        Ok(()) => {
+                            self.record_history(
+                                HistoryKind::Maintenance,
+                                "Kosongkan Recycle Bin".to_owned(),
+                                format!(
+                                    "{} item dikosongkan dari Recycle Bin.",
+                                    format_count(freed_items.max(initial_items))
+                                ),
+                                freed_bytes.max(initial_bytes),
+                                freed_items.max(initial_items),
+                                0,
+                                vec![],
+                            );
+                            self.toasts.success(
+                                "Recycle Bin Dikosongkan",
+                                Some(format!(
+                                    "{} dibebaskan.",
+                                    format_bytes(freed_bytes.max(initial_bytes))
+                                )),
+                            );
+                        }
+                        Err(err) => {
+                            if freed_items > 0 || freed_bytes > 0 {
+                                self.record_history(
+                                    HistoryKind::Maintenance,
+                                    "Kosongkan Recycle Bin (Sebagian)".to_owned(),
+                                    format!(
+                                        "{} item dikosongkan • {} tersisa.",
+                                        format_count(freed_items),
+                                        format_count(remaining_items)
+                                    ),
+                                    freed_bytes,
+                                    freed_items,
+                                    remaining_items,
+                                    vec![err.clone()],
+                                );
+                            }
+                            self.toasts
+                                .error("Gagal Mengosongkan Recycle Bin", Some(err));
+                        }
+                    }
+                    self.start_background_scan(ctx, false);
                 }
                 BgEvent::AnalyzerFinished { mode, outcome } => {
                     self.analyzer.is_scanning = false;
@@ -1365,6 +1526,21 @@ impl RapiDiskApp {
                                     let _ = save_config(&self.config);
                                 }
                                 let tag = info.tag_name.clone();
+                                let toast_detail = if !info.changelog_highlights.is_empty() {
+                                    let preview = info
+                                        .changelog_highlights
+                                        .iter()
+                                        .take(2)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(" • ");
+                                    format!(
+                                        "Yang baru: {preview}. Klik Update untuk melihat changelog & memasang."
+                                    )
+                                } else {
+                                    "Klik banner hijau atau tombol Update di sidebar untuk melihat changelog & memasang."
+                                        .to_owned()
+                                };
                                 self.update_ui.available_release = Some(info);
                                 self.update_ui.banner_dismissed = false;
                                 self.update_ui.download_error = None;
@@ -1373,10 +1549,7 @@ impl RapiDiskApp {
                                 }
                                 self.toasts.info(
                                     format!("Pembaruan RapiDisk {tag} Tersedia"),
-                                    Some(
-                                        "Klik banner hijau atau tombol Update di sidebar untuk memasang."
-                                            .to_owned(),
-                                    ),
+                                    Some(toast_detail),
                                 );
                             }
                         }
@@ -2123,6 +2296,12 @@ impl RapiDiskApp {
                     self.confirm_permanent_open = true;
                 }
             },
+            CleanerAction::CancelOperation => {
+                if let Some(prog) = &self.cleaner_progress {
+                    prog.request_cancel();
+                    ctx.request_repaint();
+                }
+            }
             CleanerAction::RescanTargets => {
                 self.start_background_scan(ctx, true);
             }
@@ -2282,34 +2461,7 @@ impl RapiDiskApp {
                 }
             }
             MaintenanceAction::EmptyRecycleBin => {
-                let (rb_sz, rb_cnt) = query_recycle_bin();
-                match empty_recycle_bin() {
-                    Ok(()) => {
-                        self.maintenance.recycle_bin_size = 0;
-                        self.maintenance.recycle_bin_items = 0;
-                        self.record_history(
-                            HistoryKind::Maintenance,
-                            "Kosongkan Recycle Bin".to_owned(),
-                            format!("{} item dikosongkan dari Recycle Bin.", format_count(rb_cnt)),
-                            rb_sz,
-                            rb_cnt,
-                            0,
-                            vec![],
-                        );
-                        self.toasts.success(
-                            "Recycle Bin Dikosongkan",
-                            Some(format!("{} dibebaskan.", format_bytes(rb_sz))),
-                        );
-                        self.start_background_scan(ctx, false);
-                    }
-                    Err(err) => {
-                        let (rem_sz, rem_cnt) = query_recycle_bin();
-                        self.maintenance.recycle_bin_size = rem_sz;
-                        self.maintenance.recycle_bin_items = rem_cnt;
-                        self.toasts.error("Gagal Mengosongkan Recycle Bin", Some(err));
-                        self.start_background_scan(ctx, false);
-                    }
-                }
+                self.start_empty_recycle_bin(ctx);
             }
             MaintenanceAction::OpenRecycleBin => {
                 if let Err(err) = open_recycle_bin() {
@@ -3136,6 +3288,26 @@ impl eframe::App for RapiDiskApp {
             }
         }
 
+        // Segarkan UI secara halus selama progres pembersihan, pemindaian, atau pengosongan Recycle Bin berjalan
+        if self.is_scanning || self.is_cleaning || self.maintenance.recycle_bin_progress.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+
+        let cleaner_snap = self.cleaner_progress.as_ref().map(|p| p.snapshot());
+        let cleaner_badge_progress = cleaner_snap.as_ref().map(|s| {
+            let col = match s.kind {
+                CleanerProgressKind::Permanent => STATUS_ROSE,
+                CleanerProgressKind::RecycleBin => STATUS_EMERALD,
+                CleanerProgressKind::DryRun | CleanerProgressKind::Scan => ACCENT_CYAN,
+            };
+            (s.percent(), col)
+        });
+        let maint_badge_progress = self
+            .maintenance
+            .recycle_bin_progress
+            .as_ref()
+            .map(|p| p.snapshot().percent());
+
         let badges = SidebarBadges {
             critical_drives: self
                 .drives
@@ -3148,6 +3320,8 @@ impl eframe::App for RapiDiskApp {
                 .filter(|d| d.health == DriveHealth::Warning)
                 .count(),
             cleanable_bytes: self.targets.iter().map(|t| t.size_bytes).sum(),
+            cleaner_progress: cleaner_badge_progress,
+            maintenance_progress: maint_badge_progress,
             is_busy: self.is_scanning || self.is_cleaning,
             is_analyzing: self.analyzer.is_scanning,
             is_scanning_duplicates: self.duplicates.is_scanning,
@@ -3211,6 +3385,7 @@ impl eframe::App for RapiDiskApp {
                 self.is_admin,
                 self.is_scanning,
                 self.is_cleaning,
+                cleaner_snap.as_ref(),
             );
             self.handle_cleaner_action(ctx, sticky_act);
         } else if self.active_tab == NavTab::Duplicates {

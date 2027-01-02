@@ -22,6 +22,8 @@ pub struct SidebarBadges {
     pub critical_drives: usize,
     pub warning_drives: usize,
     pub cleanable_bytes: u64,
+    pub cleaner_progress: Option<(u8, Color32)>,
+    pub maintenance_progress: Option<u8>,
     pub is_busy: bool,
     pub is_analyzing: bool,
     pub is_scanning_duplicates: bool,
@@ -311,7 +313,9 @@ fn dynamic_badge(tab: NavTab, badges: &SidebarBadges) -> Option<(String, Color32
             }
         }
         NavTab::Cleaner => {
-            if badges.cleanable_bytes > 0 {
+            if let Some((pct, col)) = badges.cleaner_progress {
+                Some((format!("{pct}%"), col))
+            } else if badges.cleanable_bytes > 0 {
                 Some((format_bytes_compact(badges.cleanable_bytes), ACCENT_CYAN))
             } else {
                 None
@@ -339,7 +343,14 @@ fn dynamic_badge(tab: NavTab, badges: &SidebarBadges) -> Option<(String, Color32
         NavTab::FastCopy => badges
             .fast_copy_progress
             .map(|pct| (format!("{pct}%"), STATUS_EMERALD)),
-        NavTab::Maintenance => None,
+        NavTab::Maintenance => badges.maintenance_progress.map(|pct| {
+            let txt = if pct > 0 {
+                format!("{pct}%")
+            } else {
+                "...".to_owned()
+            };
+            (txt, STATUS_AMBER)
+        }),
         NavTab::History => {
             if badges.history_count > 0 {
                 Some((badges.history_count.to_string(), TEXT_MUTED))

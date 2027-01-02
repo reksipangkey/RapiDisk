@@ -1,4 +1,6 @@
-use crate::core::disk_temp::DiskTempHealth;
+use crate::core::disk_temp::{
+    effective_thresholds, DiskTempHealth, DEFAULT_HOT_THRESHOLD_C, DEFAULT_WARM_THRESHOLD_C,
+};
 use crate::core::format::{format_bytes, format_count};
 use crate::core::history::{HistoryEntry, HistoryKind, HistoryStore};
 use crate::core::temp_log::{
@@ -691,18 +693,53 @@ fn show_temp_log_subtab(
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                for (orig_idx, s) in active_series.iter().rev() {
-                    let col = SERIES_PALETTE[*orig_idx % SERIES_PALETTE.len()];
+                // Legenda status warna titik suhu (Normal / Hangat / Panas)
+                for (lbl, col) in [
+                    ("Panas", STATUS_ROSE),
+                    ("Hangat", STATUS_AMBER),
+                    ("Normal", STATUS_EMERALD),
+                ] {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.5, col);
                         ui.label(
-                            egui::RichText::new(s.short_label())
-                                .font(bold_font(11.0))
-                                .color(TEXT_SECONDARY),
+                            egui::RichText::new(lbl)
+                                .font(bold_font(10.5))
+                                .color(col),
                         );
                     });
+                }
+
+                // Legenda garis disk saat menampilkan lebih dari 1 disk atau label disk aktif
+                if !active_series.is_empty() {
+                    ui.label(
+                        egui::RichText::new("│")
+                            .size(11.0)
+                            .color(BORDER_SUBTLE),
+                    );
+                    for (orig_idx, s) in active_series.iter().rev() {
+                        let col = SERIES_PALETTE[*orig_idx % SERIES_PALETTE.len()];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if active_series.len() > 1 {
+                                let (bar, _) =
+                                    ui.allocate_exact_size(vec2(12.0, 8.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(bar.left(), bar.center().y),
+                                        pos2(bar.right(), bar.center().y),
+                                    ],
+                                    Stroke::new(2.2_f32, col),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(s.short_label())
+                                    .font(bold_font(11.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    }
                 }
             });
         });
@@ -937,17 +974,49 @@ fn paint_temperature_chart(
         );
     }
 
-    // Garis panduan ambang Panas (60 °C atau ambang sensor jika 1 disk)
-    let hot_line_c = if active_series.len() == 1 {
-        active_series[0].1.critical_c.unwrap_or(60) as f32
+    // Garis panduan ambang Hangat & Panas (pakai ambang sensor jika 1 disk, atau standar 48/60 °C)
+    let (warn_line_c, hot_line_c) = if active_series.len() == 1 {
+        let (w, h, _) =
+            effective_thresholds(active_series[0].1.warning_c, active_series[0].1.critical_c);
+        (w as f32, h as f32)
     } else {
-        60.0
+        (
+            DEFAULT_WARM_THRESHOLD_C as f32,
+            DEFAULT_HOT_THRESHOLD_C as f32,
+        )
     };
+    if warn_line_c >= y_min && warn_line_c <= y_max {
+        let y_warn = plot.bottom() - ((warn_line_c - y_min) / y_span) * plot.height();
+        paint_dashed_h_line(
+            painter,
+            plot.left(),
+            plot.right(),
+            y_warn,
+            Stroke::new(1.0_f32, with_alpha(STATUS_AMBER, 85)),
+        );
+        painter.text(
+            pos2(plot.right() - 4.0, y_warn - 3.0),
+            Align2::RIGHT_BOTTOM,
+            format!("Hangat {:.0}°", warn_line_c),
+            mono_font(9.0),
+            with_alpha(STATUS_AMBER, 175),
+        );
+    }
     if hot_line_c >= y_min && hot_line_c <= y_max {
         let y_hot = plot.bottom() - ((hot_line_c - y_min) / y_span) * plot.height();
-        painter.line_segment(
-            [pos2(plot.left(), y_hot), pos2(plot.right(), y_hot)],
-            Stroke::new(1.0_f32, with_alpha(STATUS_ROSE, 90)),
+        paint_dashed_h_line(
+            painter,
+            plot.left(),
+            plot.right(),
+            y_hot,
+            Stroke::new(1.0_f32, with_alpha(STATUS_ROSE, 105)),
+        );
+        painter.text(
+            pos2(plot.right() - 4.0, y_hot - 3.0),
+            Align2::RIGHT_BOTTOM,
+            format!("Panas {:.0}°", hot_line_c),
+            mono_font(9.0),
+            with_alpha(STATUS_ROSE, 195),
         );
     }
 
@@ -975,27 +1044,84 @@ fn paint_temperature_chart(
         );
     }
 
-    // Gambar garis kurva tiap disk
+    let single_series = active_series.len() == 1;
+
+    // Gambar garis kurva & titik status suhu untuk tiap disk
     for &(orig_idx, s) in active_series {
-        let col = SERIES_PALETTE[orig_idx % SERIES_PALETTE.len()];
-        let mut pts: Vec<egui::Pos2> = Vec::new();
-        for smp in &s.samples {
+        let series_col = SERIES_PALETTE[orig_idx % SERIES_PALETTE.len()];
+        let mut pts: Vec<(egui::Pos2, TempSample)> = Vec::new();
+        for &smp in &s.samples {
             if smp.ts_secs < cutoff {
                 continue;
             }
             let x = plot.left() + ((smp.ts_secs - t_start) as f32 / t_span) * plot.width();
             let y = plot.bottom() - ((smp.temp_c as f32 - y_min) / y_span) * plot.height();
-            pts.push(pos2(x, y));
+            pts.push((pos2(x, y), smp));
         }
+
+        // 1) Garis penghubung antar titik
         if pts.len() >= 2 {
-            painter.add(egui::Shape::line(
-                pts.clone(),
-                Stroke::new(4.0_f32, with_alpha(col, 32)),
-            ));
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, col)));
+            if single_series {
+                // Pada mode 1 disk, warnai segmen garis mengikuti status suhu tertinggi di segmen tsb
+                for pair in pts.windows(2) {
+                    let (p0, s0) = pair[0];
+                    let (p1, s1) = pair[1];
+                    let seg_health = max_temp_health(s0.health_enum(), s1.health_enum());
+                    let seg_col = temp_health_color(seg_health);
+                    painter.line_segment([p0, p1], Stroke::new(4.2_f32, with_alpha(seg_col, 34)));
+                    painter.line_segment([p0, p1], Stroke::new(2.0_f32, seg_col));
+                }
+            } else {
+                // Pada mode multi-disk, pertahankan warna garis per-disk agar jalur mudah dibedakan
+                let line_pts: Vec<egui::Pos2> = pts.iter().map(|(p, _)| *p).collect();
+                painter.add(egui::Shape::line(
+                    line_pts.clone(),
+                    Stroke::new(3.6_f32, with_alpha(series_col, 28)),
+                ));
+                painter.add(egui::Shape::line(
+                    line_pts,
+                    Stroke::new(1.8_f32, with_alpha(series_col, 210)),
+                ));
+            }
         }
-        if let Some(&last) = pts.last() {
-            painter.circle_filled(last, 3.2, col);
+
+        // 2) Titik sampel hanya ditempatkan saat suhu/status berubah (Δ ≠ 0) + titik ujung terbaru
+        let mut last_normal_x = f32::NEG_INFINITY;
+        let total = pts.len();
+        for (i, &(pt, smp)) in pts.iter().enumerate() {
+            let is_last = i + 1 == total;
+            let health = smp.health_enum();
+            let changed = if i == 0 {
+                health != DiskTempHealth::Normal
+            } else {
+                smp.temp_c != pts[i - 1].1.temp_c || smp.health != pts[i - 1].1.health
+            };
+
+            if !changed && !is_last {
+                continue;
+            }
+            if !is_last && health == DiskTempHealth::Normal && (pt.x - last_normal_x).abs() < 4.5 {
+                continue;
+            }
+
+            let dot_col = temp_health_color(health);
+            match health {
+                DiskTempHealth::Hot => {
+                    painter.circle_filled(pt, 6.2, with_alpha(dot_col, 50));
+                    painter.circle_filled(pt, 4.2, BG_INSET);
+                    painter.circle_filled(pt, if is_last { 3.8 } else { 3.2 }, dot_col);
+                }
+                DiskTempHealth::Warm => {
+                    painter.circle_filled(pt, 5.6, with_alpha(dot_col, 44));
+                    painter.circle_filled(pt, 3.9, BG_INSET);
+                    painter.circle_filled(pt, if is_last { 3.6 } else { 3.0 }, dot_col);
+                }
+                DiskTempHealth::Normal => {
+                    painter.circle_filled(pt, if is_last { 4.2 } else { 3.2 }, BG_INSET);
+                    painter.circle_filled(pt, if is_last { 3.4 } else { 2.3 }, dot_col);
+                    last_normal_x = pt.x;
+                }
+            }
         }
     }
 
@@ -1009,39 +1135,97 @@ fn paint_temperature_chart(
                 Stroke::new(1.0_f32, with_alpha(TEXT_SECONDARY, 120)),
             );
 
+            // Sorot titik terdekat pada grafik dengan warna status suhunya
+            for &(_, s) in active_series {
+                if let Some(nearest) = s
+                    .samples
+                    .iter()
+                    .filter(|smp| smp.ts_secs >= cutoff)
+                    .min_by_key(|smp| smp.ts_secs.abs_diff(hover_ts))
+                {
+                    let nx =
+                        plot.left() + ((nearest.ts_secs - t_start) as f32 / t_span) * plot.width();
+                    let ny = plot.bottom()
+                        - ((nearest.temp_c as f32 - y_min) / y_span) * plot.height();
+                    let npt = pos2(nx, ny);
+                    let hc = temp_health_color(nearest.health_enum());
+                    painter.circle_filled(npt, 7.5, with_alpha(hc, 55));
+                    painter.circle_stroke(npt, 5.2, Stroke::new(1.5_f32, TEXT_PRIMARY));
+                    painter.circle_filled(npt, 3.8, hc);
+                }
+            }
+
             resp.on_hover_ui_at_pointer(|ui| {
                 ui.label(
                     egui::RichText::new(format_unix_timestamp(hover_ts))
                         .font(mono_font(10.5))
                         .color(TEXT_SECONDARY),
                 );
-                for &(orig_idx, s) in active_series {
-                    let col = SERIES_PALETTE[orig_idx % SERIES_PALETTE.len()];
+                for &(_, s) in active_series {
                     if let Some(nearest) = s
                         .samples
                         .iter()
                         .filter(|smp| smp.ts_secs >= cutoff)
                         .min_by_key(|smp| smp.ts_secs.abs_diff(hover_ts))
                     {
+                        let health = nearest.health_enum();
+                        let hc = temp_health_color(health);
                         ui.horizontal(|ui| {
                             let (dot, _) =
                                 ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, col);
+                            ui.painter().circle_filled(dot.center(), 3.2, hc);
+                            ui.label(
+                                egui::RichText::new(format!("{}:", s.short_label()))
+                                    .font(bold_font(11.0))
+                                    .color(TEXT_PRIMARY),
+                            );
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}: {} °C ({})",
-                                    s.short_label(),
+                                    "{} °C ({})",
                                     nearest.temp_c,
-                                    nearest.health_enum().label()
+                                    health.label()
                                 ))
                                 .font(mono_font(11.0))
-                                .color(TEXT_PRIMARY),
+                                .color(hc),
                             );
                         });
                     }
                 }
             });
         }
+    }
+}
+
+fn temp_health_color(health: DiskTempHealth) -> Color32 {
+    match health {
+        DiskTempHealth::Normal => STATUS_EMERALD,
+        DiskTempHealth::Warm => STATUS_AMBER,
+        DiskTempHealth::Hot => STATUS_ROSE,
+    }
+}
+
+fn max_temp_health(a: DiskTempHealth, b: DiskTempHealth) -> DiskTempHealth {
+    match (a, b) {
+        (DiskTempHealth::Hot, _) | (_, DiskTempHealth::Hot) => DiskTempHealth::Hot,
+        (DiskTempHealth::Warm, _) | (_, DiskTempHealth::Warm) => DiskTempHealth::Warm,
+        _ => DiskTempHealth::Normal,
+    }
+}
+
+fn paint_dashed_h_line(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    stroke: Stroke,
+) {
+    let dash = 6.0_f32;
+    let gap = 4.0_f32;
+    let mut x = x_start;
+    while x < x_end {
+        let nx = (x + dash).min(x_end);
+        painter.line_segment([pos2(x, y), pos2(nx, y)], stroke);
+        x += dash + gap;
     }
 }
 

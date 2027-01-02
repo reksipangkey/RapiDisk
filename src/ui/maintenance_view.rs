@@ -1,5 +1,7 @@
+use crate::core::cleaner::RecycleBinProgress;
 use crate::core::format::{format_bytes, format_count};
 use crate::core::relocate::{DevToolKind, RelocationOverview};
+use crate::ui::cleaner_view::paint_compact_progress_bar;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, card_frame, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CANVAS, BG_CARD,
@@ -40,6 +42,7 @@ pub struct MaintenanceUiState {
     pub relocating: bool,
     pub recycle_bin_size: u64,
     pub recycle_bin_items: u64,
+    pub recycle_bin_progress: Option<RecycleBinProgress>,
 }
 
 impl Default for MaintenanceUiState {
@@ -57,6 +60,7 @@ impl Default for MaintenanceUiState {
             relocating: false,
             recycle_bin_size: 0,
             recycle_bin_items: 0,
+            recycle_bin_progress: None,
         }
     }
 }
@@ -152,20 +156,53 @@ pub fn show_maintenance_view(
                 .size(12.0)
                 .color(TEXT_SECONDARY),
             );
-            ui.add_space(26.0);
-            ui.horizontal(|ui| {
-                if subtle_accent_btn(
-                    ui,
-                    "Kosongkan Recycle Bin",
-                    STATUS_ROSE,
-                    state.recycle_bin_size > 0 || state.recycle_bin_items > 0,
-                ) {
-                    action = MaintenanceAction::EmptyRecycleBin;
-                }
-                if subtle_btn(ui, "Buka Recycle Bin", true) {
-                    action = MaintenanceAction::OpenRecycleBin;
-                }
-            });
+            if let Some(rb_prog) = &state.recycle_bin_progress {
+                let snap = rb_prog.snapshot();
+                let pct = snap.percent();
+                let frac = snap.fraction();
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spinner();
+                    let status_text = if snap.initial_items > 0 {
+                        format!(
+                            "{pct}% • Mengosongkan {} • {}/{} item ({})",
+                            snap.active_drive,
+                            format_count(snap.cleared_items()),
+                            format_count(snap.initial_items),
+                            format_bytes(snap.cleared_bytes())
+                        )
+                    } else {
+                        format!("Mengosongkan {}...", snap.active_drive)
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(status_text)
+                                .font(bold_font(11.5))
+                                .color(STATUS_AMBER),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add_space(6.0);
+                let bar_w = ui.available_width().max(120.0);
+                paint_compact_progress_bar(ui, bar_w, 8.0, frac, STATUS_AMBER, pct == 0);
+            } else {
+                ui.add_space(26.0);
+                ui.horizontal(|ui| {
+                    if subtle_accent_btn(
+                        ui,
+                        "Kosongkan Recycle Bin",
+                        STATUS_ROSE,
+                        state.recycle_bin_size > 0 || state.recycle_bin_items > 0,
+                    ) {
+                        action = MaintenanceAction::EmptyRecycleBin;
+                    }
+                    if subtle_btn(ui, "Buka Recycle Bin", true) {
+                        action = MaintenanceAction::OpenRecycleBin;
+                    }
+                });
+            }
         });
     });
 

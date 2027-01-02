@@ -1,13 +1,17 @@
 use crate::core::format::format_bytes;
 use crate::core::updater::{
-    current_app_version, ReleaseInfo, UpdateDownloadPhase, UpdateDownloadProgress,
+    current_app_version, current_version_changelog, parse_changelog_markdown, ChangelogKind,
+    ReleaseInfo, UpdateDownloadPhase, UpdateDownloadProgress,
 };
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CARD, BG_INSET, BORDER_SUBTLE,
     STATUS_AMBER, STATUS_EMERALD, STATUS_ROSE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Margin, Sense, Stroke};
+use eframe::egui::{
+    self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, Margin, Sense, Stroke,
+    TextFormat,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -94,7 +98,7 @@ pub fn show_update_banner(ui: &mut egui::Ui, state: &UpdateUiState) -> UpdateAct
                     let cta_label = if state.downloading {
                         "Lihat Progres Unduhan"
                     } else {
-                        "Lihat & Pasang"
+                        "Changelog & Pasang"
                     };
                     let cta_btn = egui::Button::new(
                         egui::RichText::new(cta_label)
@@ -104,7 +108,7 @@ pub fn show_update_banner(ui: &mut egui::Ui, state: &UpdateUiState) -> UpdateAct
                     .fill(STATUS_EMERALD)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(7))
-                    .min_size(vec2(114.0, 26.0));
+                    .min_size(vec2(138.0, 26.0));
                     let cta_resp = ui.add(cta_btn);
                     if cta_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -114,6 +118,27 @@ pub fn show_update_banner(ui: &mut egui::Ui, state: &UpdateUiState) -> UpdateAct
                     }
                 });
             });
+
+            if !rel.changelog_highlights.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(
+                        egui::RichText::new("Yang baru:")
+                            .font(bold_font(11.0))
+                            .color(STATUS_EMERALD),
+                    );
+                    let preview = rel.changelog_highlights.join("  •  ");
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(preview)
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
+                });
+            }
         });
 
     action
@@ -146,8 +171,8 @@ pub fn show_update_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .default_width(540.0)
-        .max_width(540.0)
+        .default_width(580.0)
+        .max_width(580.0)
         .frame(
             egui::Frame::new()
                 .fill(BG_CARD)
@@ -156,7 +181,7 @@ pub fn show_update_modal(
                 .inner_margin(Margin::same(22)),
         )
         .show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(580.0);
 
             // Header Modal
             ui.horizontal(|ui| {
@@ -267,30 +292,28 @@ pub fn show_update_modal(
 
                 ui.add_space(12.0);
 
-                // Catatan Rilis (Release Notes)
-                ui.label(
-                    egui::RichText::new("Catatan Rilis")
-                        .font(bold_font(12.0))
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(4.0);
-                inset_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .id_salt("update_release_notes_scroll")
-                        .max_height(180.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&rel.release_notes)
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
-                        });
+                // Changelog & Catatan Rilis Terstruktur
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Changelog & Catatan Rilis")
+                            .font(bold_font(12.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("CHANGELOG.md")
+                                .font(mono_font(10.0))
+                                .color(TEXT_MUTED),
+                        );
+                    });
                 });
+                ui.add_space(5.0);
+                render_structured_changelog(
+                    ui,
+                    "update_release_notes_scroll",
+                    &rel.release_notes,
+                    240.0,
+                );
 
                 // Progres Unduhan Live
                 if state.downloading {
@@ -418,6 +441,23 @@ pub fn show_update_modal(
                         });
                     });
                 });
+
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Changelog Versi Saat Ini (v{})",
+                        current_app_version()
+                    ))
+                    .font(bold_font(12.0))
+                    .color(TEXT_PRIMARY),
+                );
+                ui.add_space(5.0);
+                render_structured_changelog(
+                    ui,
+                    "current_version_changelog_scroll",
+                    &current_version_changelog(),
+                    190.0,
+                );
             }
 
             ui.add_space(12.0);
@@ -596,4 +636,125 @@ fn paint_progress_bar(ui: &mut egui::Ui, fraction: f32, fill_color: Color32) {
         let fill_rect = egui::Rect::from_min_size(pos2(rect.left(), rect.top()), vec2(fill_w, rect.height()));
         painter.rect_filled(fill_rect, CornerRadius::same(4), fill_color);
     }
+}
+
+fn changelog_kind_color(kind: ChangelogKind) -> Color32 {
+    match kind {
+        ChangelogKind::Added => STATUS_EMERALD,
+        ChangelogKind::Changed => ACCENT_CYAN,
+        ChangelogKind::Fixed => STATUS_AMBER,
+        ChangelogKind::Security => STATUS_ROSE,
+        ChangelogKind::Removed => TEXT_MUTED,
+        ChangelogKind::Other => TEXT_SECONDARY,
+    }
+}
+
+fn render_structured_changelog(ui: &mut egui::Ui, id_salt: &str, markdown: &str, max_height: f32) {
+    let blocks = parse_changelog_markdown(markdown);
+
+    inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .max_height(max_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if blocks.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(markdown)
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    return;
+                }
+
+                for (b_idx, block) in blocks.iter().enumerate() {
+                    if b_idx > 0 {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                    }
+
+                    if let Some(ver) = &block.version_label {
+                        ui.horizontal(|ui| {
+                            mini_pill(ui, ver, STATUS_EMERALD);
+                            if let Some(dt) = &block.date {
+                                ui.label(
+                                    egui::RichText::new(dt)
+                                        .font(mono_font(10.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+
+                    for (g_idx, group) in block.groups.iter().enumerate() {
+                        if g_idx > 0 {
+                            ui.add_space(8.0);
+                        }
+                        let g_col = changelog_kind_color(group.kind);
+                        ui.horizontal(|ui| {
+                            mini_pill(ui, &group.heading, g_col);
+                        });
+                        ui.add_space(4.0);
+
+                        for item in &group.items {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let left_pad = if item.indent > 0 { 16.0 } else { 4.0 };
+                                ui.add_space(left_pad);
+
+                                let bullet_glyph = if item.indent > 0 { "◦" } else { "•" };
+                                ui.label(
+                                    egui::RichText::new(bullet_glyph)
+                                        .font(bold_font(12.0))
+                                        .color(g_col),
+                                );
+
+                                let mut job = LayoutJob::default();
+                                if let Some(lead) = &item.lead {
+                                    job.append(
+                                        lead,
+                                        0.0,
+                                        TextFormat {
+                                            font_id: bold_font(11.8),
+                                            color: TEXT_PRIMARY,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if !item.text.is_empty() {
+                                        job.append(
+                                            ": ",
+                                            0.0,
+                                            TextFormat {
+                                                font_id: bold_font(11.8),
+                                                color: TEXT_MUTED,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                }
+                                if !item.text.is_empty() {
+                                    job.append(
+                                        &item.text,
+                                        0.0,
+                                        TextFormat {
+                                            font_id: egui::FontId::proportional(11.8),
+                                            color: TEXT_SECONDARY,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                ui.add(egui::Label::new(job).wrap());
+                            });
+                            ui.add_space(3.0);
+                        }
+                    }
+                }
+            });
+    });
 }

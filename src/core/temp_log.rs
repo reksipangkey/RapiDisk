@@ -1,7 +1,7 @@
 use crate::core::config::config_dir;
 use crate::core::disk_temp::{DiskTempHealth, DiskTempStatus};
 use crate::core::drives::DriveInfo;
-use crate::core::format::format_system_time;
+use crate::core::format::{format_local_clock, format_local_datetime_with_secs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -412,16 +412,15 @@ pub fn format_unix_timestamp(ts_secs: u64) -> String {
     if ts_secs == 0 {
         return "-".to_owned();
     }
-    format_system_time(UNIX_EPOCH + Duration::from_secs(ts_secs))
+    format_local_datetime_with_secs(UNIX_EPOCH + Duration::from_secs(ts_secs))
 }
 
-/// Mengambil hanya bagian `HH:MM:SS` (atau 8 karakter terakhir) dari `format_unix_timestamp` untuk label sumbu grafik.
+/// Mengembalikan jam lokal ringkas `HH:MM:SS` untuk label sumbu X grafik & waktu puncak suhu.
 pub fn format_short_clock(ts_secs: u64) -> String {
-    let full = format_unix_timestamp(ts_secs);
-    full.split_whitespace()
-        .last()
-        .unwrap_or(&full)
-        .to_owned()
+    if ts_secs == 0 {
+        return "-".to_owned();
+    }
+    format_local_clock(UNIX_EPOCH + Duration::from_secs(ts_secs))
 }
 
 pub fn temp_log_file_path() -> PathBuf {
@@ -606,6 +605,12 @@ mod tests {
         let csv = store.format_csv(None);
         assert!(csv.starts_with("timestamp,disk,drives,model,bus,temp_c,status\n"));
         assert!(csv.contains("PhysicalDrive2,F:,PNY  CS2140,NVMe,43,Normal"));
+        assert!(!csv.contains("UTC"));
+
+        let clk = format_short_clock(t0);
+        assert_eq!(clk.len(), 8);
+        assert_eq!(clk.chars().filter(|&c| c == ':').count(), 2);
+        assert!(!clk.contains("UTC"));
 
         let tmp_file = std::env::temp_dir().join(format!("rapidisk_temp_log_test_{t0}.json"));
         save_temp_log_to_path(&store, &tmp_file).unwrap();

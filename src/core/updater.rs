@@ -7,6 +7,8 @@ use std::sync::Arc;
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/reksipangkey/RapiDisk/releases/latest";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/reksipangkey/RapiDisk/releases/latest";
+const GITHUB_RAW_CHANGELOG_BASE: &str = "https://raw.githubusercontent.com/reksipangkey/RapiDisk";
+const BUNDLED_CHANGELOG: &str = include_str!("../../CHANGELOG.md");
 
 /// Mengembalikan versi aplikasi saat ini dari `Cargo.toml` (mis. `"1.4.0"`).
 pub fn current_app_version() -> &'static str {
@@ -39,10 +41,369 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub published_at: String,
     pub release_notes: String,
+    pub changelog_highlights: Vec<String>,
     pub installer_name: Option<String>,
     pub installer_url: Option<String>,
     pub installer_size: u64,
     pub checksums_url: Option<String>,
+}
+
+/// Kategori subbagian Keep-a-Changelog untuk pewarnaan badge di UI modal pembaruan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangelogKind {
+    Added,
+    Changed,
+    Fixed,
+    Security,
+    Removed,
+    Other,
+}
+
+impl ChangelogKind {
+    pub fn from_heading(heading: &str) -> Self {
+        let lower = heading.trim().to_ascii_lowercase();
+        if lower.contains("ditambahkan") || lower.contains("added") || lower.contains("baru") {
+            ChangelogKind::Added
+        } else if lower.contains("diubah") || lower.contains("changed") || lower.contains("peningkatan") {
+            ChangelogKind::Changed
+        } else if lower.contains("diperbaiki") || lower.contains("fixed") || lower.contains("perbaikan") {
+            ChangelogKind::Fixed
+        } else if lower.contains("keamanan") || lower.contains("security") {
+            ChangelogKind::Security
+        } else if lower.contains("dihapus") || lower.contains("removed") {
+            ChangelogKind::Removed
+        } else {
+            ChangelogKind::Other
+        }
+    }
+}
+
+/// Satu baris item changelog yang sudah dibersihkan dari sintaks Markdown mentah.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogBullet {
+    pub indent: u8,
+    pub lead: Option<String>,
+    pub text: String,
+}
+
+/// Kelompok item di bawah satu subbagian (`### Ditambahkan`, `### Diperbaiki`, dll.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogGroup {
+    pub heading: String,
+    pub kind: ChangelogKind,
+    pub items: Vec<ChangelogBullet>,
+}
+
+/// Satu blok versi di dalam changelog (mis. `v1.8.0` • `2027-01-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogVersionBlock {
+    pub version_label: Option<String>,
+    pub date: Option<String>,
+    pub groups: Vec<ChangelogGroup>,
+}
+
+/// Membersihkan sintaks Markdown inline sederhana (`**teks**`, `*teks*`, `` `kode` ``, `[teks](url)`).
+fn strip_inline_markdown(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    // Ubah link markdown `[label](url)` menjadi `label`
+    while let Some(open_b) = s.find('[') {
+        let Some(close_b_rel) = s[open_b + 1..].find("](") else {
+            break;
+        };
+        let close_b = open_b + 1 + close_b_rel;
+        let Some(close_p_rel) = s[close_b + 2..].find(')') else {
+            break;
+        };
+        let close_p = close_b + 2 + close_p_rel;
+        let label = s[open_b + 1..close_b].to_owned();
+        s.replace_range(open_b..=close_p, &label);
+    }
+    s = s.replace("**", "").replace('`', "");
+    // Bersihkan `*kata*` italic tanpa menghapus karakter bintang berdiri sendiri
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            let prev_space = i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(';
+            let next_non_space = i + 1 < chars.len() && !chars[i + 1].is_whitespace();
+            if prev_space && next_non_space {
+                if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '*') {
+                    let end = i + 1 + end_rel;
+                    for &c in &chars[i + 1..end] {
+                        out.push(c);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+/// Memisahkan judul tebal di awal bullet (`**Judul:** isi...`) menjadi `(Some("Judul"), "isi...")`.
+fn parse_bullet_text(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("**") {
+        if let Some(end_bold) = rest.find("**") {
+            let bold_raw = rest[..end_bold].trim();
+            let after = rest[end_bold + 2..].trim();
+            let clean_lead = strip_inline_markdown(bold_raw)
+                .trim_end_matches(':')
+                .trim()
+                .to_owned();
+            let clean_after = strip_inline_markdown(after.trim_start_matches(':').trim());
+            if !clean_lead.is_empty() {
+                return (Some(clean_lead), clean_after);
+            }
+        }
+    }
+    (None, strip_inline_markdown(trimmed))
+}
+
+/// Mem-parse heading versi Keep-a-Changelog (`## [1.7.0] - 2027-01-02` atau `## v1.7.0`).
+fn parse_version_heading(line: &str) -> Option<(String, Option<String>)> {
+    let rest = line.trim().strip_prefix("## ")?.trim();
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ver = after_open[..close].trim().to_owned();
+        let tail = after_open[close + 1..].trim();
+        let date = tail
+            .strip_prefix('-')
+            .or_else(|| tail.strip_prefix('—'))
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        return Some((ver, date));
+    }
+    if parse_semver(rest.split_whitespace().next().unwrap_or("")).is_some() {
+        let mut parts = rest.splitn(2, ['-', '—']);
+        let ver = parts.next().unwrap_or("").trim().to_owned();
+        let date = parts
+            .next()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        return Some((ver, date));
+    }
+    None
+}
+
+/// Mem-parse Markdown changelog/release notes menjadi blok terstruktur untuk dirender rapi di UI.
+pub fn parse_changelog_markdown(markdown: &str) -> Vec<ChangelogVersionBlock> {
+    let mut blocks: Vec<ChangelogVersionBlock> = Vec::new();
+    let mut cur_block = ChangelogVersionBlock {
+        version_label: None,
+        date: None,
+        groups: Vec::new(),
+    };
+    let mut cur_group: Option<ChangelogGroup> = None;
+
+    let flush_group = |block: &mut ChangelogVersionBlock, group: &mut Option<ChangelogGroup>| {
+        if let Some(g) = group.take() {
+            if !g.items.is_empty() {
+                block.groups.push(g);
+            }
+        }
+    };
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        // Abaikan link referensi di bagian bawah Keep-a-Changelog (`[1.7.0]: https://...`)
+        if trimmed.starts_with('[') && trimmed.contains("]: http") {
+            continue;
+        }
+        if let Some((ver, date)) = parse_version_heading(trimmed) {
+            flush_group(&mut cur_block, &mut cur_group);
+            if !cur_block.groups.is_empty() {
+                blocks.push(cur_block);
+            }
+            let ver_display = if ver.eq_ignore_ascii_case("unreleased") {
+                "Unreleased".to_owned()
+            } else if ver.starts_with('v') || ver.starts_with('V') {
+                ver
+            } else {
+                format!("v{ver}")
+            };
+            cur_block = ChangelogVersionBlock {
+                version_label: Some(ver_display),
+                date,
+                groups: Vec::new(),
+            };
+            continue;
+        }
+        if let Some(sub) = trimmed.strip_prefix("### ").or_else(|| trimmed.strip_prefix("## ")) {
+            flush_group(&mut cur_block, &mut cur_group);
+            let clean_h = strip_inline_markdown(sub);
+            cur_group = Some(ChangelogGroup {
+                kind: ChangelogKind::from_heading(&clean_h),
+                heading: clean_h,
+                items: Vec::new(),
+            });
+            continue;
+        }
+        if trimmed.starts_with("# ") {
+            continue;
+        }
+
+        let leading_spaces = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
+        let bullet_body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "));
+
+        if let Some(body) = bullet_body {
+            let indent = if leading_spaces >= 2 { 1 } else { 0 };
+            let (lead, text) = parse_bullet_text(body);
+            if lead.is_none() && text.is_empty() {
+                continue;
+            }
+            let group = cur_group.get_or_insert_with(|| ChangelogGroup {
+                heading: "Ringkasan Perubahan".to_owned(),
+                kind: ChangelogKind::Other,
+                items: Vec::new(),
+            });
+            group.items.push(ChangelogBullet { indent, lead, text });
+        } else {
+            let clean = strip_inline_markdown(trimmed);
+            if !clean.is_empty() {
+                let group = cur_group.get_or_insert_with(|| ChangelogGroup {
+                    heading: "Catatan Rilis".to_owned(),
+                    kind: ChangelogKind::Other,
+                    items: Vec::new(),
+                });
+                group.items.push(ChangelogBullet {
+                    indent: 0,
+                    lead: None,
+                    text: clean,
+                });
+            }
+        }
+    }
+
+    flush_group(&mut cur_block, &mut cur_group);
+    if !cur_block.groups.is_empty() {
+        blocks.push(cur_block);
+    }
+    blocks
+}
+
+/// Mengekstrak bagian-bagian `CHANGELOG.md` untuk seluruh versi `current_ver < v <= target_ver`
+/// (atau tepat `target_ver` bila sudah terpasang).
+pub fn extract_changelog_for_upgrade(
+    changelog_md: &str,
+    current_ver: &str,
+    target_ver: &str,
+) -> Option<String> {
+    let cur_sem = parse_semver(current_ver);
+    let tgt_sem = parse_semver(target_ver)?;
+
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut active_ver: Option<String> = None;
+    let mut active_buf = String::new();
+
+    for line in changelog_md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.contains("]: http") {
+            break;
+        }
+        if let Some((ver, _date)) = parse_version_heading(trimmed) {
+            if let Some(prev_v) = active_ver.take() {
+                let cleaned = active_buf.trim().to_owned();
+                if !cleaned.is_empty() {
+                    sections.push((prev_v, cleaned));
+                }
+                active_buf.clear();
+            }
+            active_ver = Some(ver);
+            active_buf.push_str(trimmed);
+            active_buf.push('\n');
+        } else if active_ver.is_some() {
+            if trimmed == "---" {
+                continue;
+            }
+            active_buf.push_str(line);
+            active_buf.push('\n');
+        }
+    }
+    if let Some(prev_v) = active_ver.take() {
+        let cleaned = active_buf.trim().to_owned();
+        if !cleaned.is_empty() {
+            sections.push((prev_v, cleaned));
+        }
+    }
+
+    let mut matched: Vec<String> = Vec::new();
+    for (ver, content) in &sections {
+        let Some(v_sem) = parse_semver(ver) else {
+            continue;
+        };
+        let in_range = match cur_sem {
+            Some(c) if tgt_sem > c => v_sem > c && v_sem <= tgt_sem,
+            _ => v_sem == tgt_sem,
+        };
+        if in_range {
+            matched.push(content.clone());
+        }
+    }
+
+    if matched.is_empty() {
+        // Fallback: ambil tepat target_ver apabila ada
+        for (ver, content) in &sections {
+            if parse_semver(ver) == Some(tgt_sem) {
+                matched.push(content.clone());
+                break;
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        None
+    } else {
+        Some(matched.join("\n\n"))
+    }
+}
+
+/// Mengambil maksimal `max_items` sorotan singkat (1 baris per poin) dari Markdown changelog
+/// untuk ditampilkan pada banner notifikasi update dan floating Toast.
+pub fn extract_changelog_highlights(markdown: &str, max_items: usize) -> Vec<String> {
+    let blocks = parse_changelog_markdown(markdown);
+    let mut out = Vec::new();
+    for block in blocks {
+        for group in block.groups {
+            for item in group.items {
+                if item.indent > 0 {
+                    continue;
+                }
+                let candidate = match &item.lead {
+                    Some(lead) if !lead.is_empty() => lead.clone(),
+                    _ => {
+                        let first_clause = item.text.split(['.', '—']).next().unwrap_or(&item.text);
+                        first_clause.trim().to_owned()
+                    }
+                };
+                if candidate.is_empty() || out.contains(&candidate) {
+                    continue;
+                }
+                out.push(candidate);
+                if out.len() >= max_items {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Mengembalikan catatan changelog untuk versi yang sedang terpasang dari `CHANGELOG.md` bawaan.
+pub fn current_version_changelog() -> String {
+    let ver = current_app_version();
+    extract_changelog_for_upgrade(BUNDLED_CHANGELOG, ver, ver)
+        .unwrap_or_else(|| "Catatan perubahan versi ini tersedia di berkas CHANGELOG.md.".to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,12 +539,15 @@ pub fn parse_github_release_json(bytes: &[u8]) -> Result<ReleaseInfo, String> {
         }
     }
 
+    let changelog_highlights = extract_changelog_highlights(&release_notes, 3);
+
     Ok(ReleaseInfo {
         tag_name,
         version,
         html_url,
         published_at,
         release_notes,
+        changelog_highlights,
         installer_name,
         installer_url,
         installer_size,
@@ -215,10 +579,26 @@ pub fn find_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
 
 /// Mengecek rilis terbaru RapiDisk di GitHub Releases.
 /// Mengembalikan `Ok(Some(info))` jika versi lebih baru tersedia, atau `Ok(None)` jika sudah terbaru.
+/// Otomatis memperkaya `release_notes` dengan bagian resmi dari `CHANGELOG.md` pada tag rilis terkait.
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     let body = winhttp_get_bytes(GITHUB_LATEST_RELEASE_API, 5_000, true)?;
-    let info = parse_github_release_json(&body)?;
+    let mut info = parse_github_release_json(&body)?;
     if is_newer_version(current_app_version(), &info.version) {
+        // Coba ambil CHANGELOG.md resmi dari tag rilis agar pengguna selalu melihat daftar perubahan
+        // lengkap (termasuk seluruh versi antara versi saat ini dan versi terbaru).
+        let raw_changelog_url = format!(
+            "{}/{}/CHANGELOG.md",
+            GITHUB_RAW_CHANGELOG_BASE, info.tag_name
+        );
+        if let Ok(cl_bytes) = winhttp_get_bytes(&raw_changelog_url, 5_000, false) {
+            let cl_text = String::from_utf8_lossy(&cl_bytes);
+            if let Some(extracted) =
+                extract_changelog_for_upgrade(&cl_text, current_app_version(), &info.version)
+            {
+                info.changelog_highlights = extract_changelog_highlights(&extracted, 3);
+                info.release_notes = extracted;
+            }
+        }
         Ok(Some(info))
     } else {
         Ok(None)
@@ -1023,5 +1403,79 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(find_expected_sha256(sums, "missing.exe"), None);
+    }
+
+    #[test]
+    fn test_extract_changelog_for_upgrade_and_highlights() {
+        let sample_cl = "\
+# Changelog
+
+## [Unreleased]
+
+### Ditambahkan
+- **Fitur Masa Depan:** Belum dirilis.
+
+---
+
+## [1.8.0] - 2027-01-03
+
+### Ditambahkan
+- **Progres Pembersihan Live:** Progress bar ringkas di footer & tombol Batal.
+  - Termasuk progres pengosongan Recycle Bin di Tab Pemeliharaan.
+
+### Diperbaiki
+- **Zona Waktu Lokal:** Menampilkan jam Windows lokal (`HH:MM:SS`).
+
+---
+
+## [1.7.0] - 2027-01-02
+
+### Ditambahkan
+- **Log Suhu Drive:** Grafik tren suhu interaktif lintas tab.
+
+---
+
+## [1.6.0] - 2027-01-01
+
+### Ditambahkan
+- **File Duplikat:** Pemindai 3-tahap ultra cepat.
+
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.8.0...HEAD
+";
+
+        // Upgrade melompati 1 versi (1.6.0 -> 1.8.0) harus menggabungkan 1.8.0 dan 1.7.0 saja
+        let extracted = extract_changelog_for_upgrade(sample_cl, "1.6.0", "1.8.0").unwrap();
+        assert!(extracted.contains("## [1.8.0]"));
+        assert!(extracted.contains("## [1.7.0]"));
+        assert!(!extracted.contains("## [1.6.0]"));
+        assert!(!extracted.contains("Unreleased"));
+
+        let blocks = parse_changelog_markdown(&extracted);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].version_label.as_deref(), Some("v1.8.0"));
+        assert_eq!(blocks[0].date.as_deref(), Some("2027-01-03"));
+        assert_eq!(blocks[0].groups.len(), 2);
+        assert_eq!(blocks[0].groups[0].kind, ChangelogKind::Added);
+        assert_eq!(
+            blocks[0].groups[0].items[0].lead.as_deref(),
+            Some("Progres Pembersihan Live")
+        );
+        assert_eq!(blocks[0].groups[0].items[1].indent, 1);
+        assert_eq!(blocks[0].groups[1].kind, ChangelogKind::Fixed);
+        assert!(!blocks[0].groups[1].items[0].text.contains('`'));
+
+        let highlights = extract_changelog_highlights(&extracted, 3);
+        assert_eq!(
+            highlights,
+            vec![
+                "Progres Pembersihan Live".to_owned(),
+                "Zona Waktu Lokal".to_owned(),
+                "Log Suhu Drive".to_owned(),
+            ]
+        );
+
+        // Bundled CHANGELOG.md harus memuat versi saat ini
+        let cur = current_version_changelog();
+        assert!(cur.contains(current_app_version()));
     }
 }

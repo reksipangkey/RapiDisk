@@ -601,15 +601,35 @@ fn drive_temp_sparkline_strip(
             let x = spark_rect.left() + (idx as f32 / n) * spark_rect.width();
             let norm = ((s.temp_c as f32 - lo) / span).clamp(0.0, 1.0);
             let y = spark_rect.bottom() - norm * spark_rect.height();
-            pts.push(pos2(x, y));
+            pts.push((pos2(x, y), s.temp_c, s.health_enum()));
         }
-        painter.add(egui::Shape::line(
-            pts.clone(),
-            Stroke::new(3.0_f32, with_alpha(line_color, 40)),
-        ));
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5_f32, line_color)));
-        if let Some(&last_pt) = pts.last() {
-            painter.circle_filled(last_pt, 2.5, line_color);
+        for pair in pts.windows(2) {
+            let (p0, _, h0) = pair[0];
+            let (p1, _, h1) = pair[1];
+            let seg_col = match (h0, h1) {
+                (DiskTempHealth::Hot, _) | (_, DiskTempHealth::Hot) => STATUS_ROSE,
+                (DiskTempHealth::Warm, _) | (_, DiskTempHealth::Warm) => STATUS_AMBER,
+                _ => STATUS_EMERALD,
+            };
+            painter.line_segment([p0, p1], Stroke::new(3.0_f32, with_alpha(seg_col, 40)));
+            painter.line_segment([p0, p1], Stroke::new(1.5_f32, seg_col));
+        }
+        // Tandai titik hanya saat suhu berubah pada status Hangat/Panas serta titik ujung terbaru
+        let mut last_mark_x = f32::NEG_INFINITY;
+        for (i, &(pt, temp_c, h)) in pts.iter().enumerate() {
+            let is_last = i + 1 == pts.len();
+            let changed = i == 0 || temp_c != pts[i - 1].1 || h != pts[i - 1].2;
+            if is_last
+                || (changed && h != DiskTempHealth::Normal && (pt.x - last_mark_x).abs() >= 4.5)
+            {
+                let c = match h {
+                    DiskTempHealth::Normal => STATUS_EMERALD,
+                    DiskTempHealth::Warm => STATUS_AMBER,
+                    DiskTempHealth::Hot => STATUS_ROSE,
+                };
+                painter.circle_filled(pt, if is_last { 2.6 } else { 2.2 }, c);
+                last_mark_x = pt.x;
+            }
         }
     } else if let Some(s) = recent.last() {
         painter.line_segment(

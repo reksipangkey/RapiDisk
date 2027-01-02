@@ -1,5 +1,6 @@
 use crate::core::cleaner::{
-    CleanMode, CleanReport, CleanTarget, CleanerCategory, DeletePreference, TargetKind,
+    CleanMode, CleanReport, CleanTarget, CleanerCategory, CleanerProgressKind,
+    CleanerProgressSnapshot, DeletePreference, TargetKind,
 };
 use crate::core::config::RapiDiskConfig;
 use crate::core::format::{format_bytes, format_count};
@@ -21,6 +22,7 @@ pub enum CleanerAction {
     OpenRecycleBin,
     RunDryRun,
     RequestClean,
+    CancelOperation,
     RescanTargets,
     RequestAdminMode,
     BrowseCustomFolder,
@@ -749,6 +751,7 @@ pub fn show_cleaner_sticky_bar(
     is_admin: bool,
     is_scanning: bool,
     is_cleaning: bool,
+    progress: Option<&CleanerProgressSnapshot>,
 ) -> CleanerAction {
     let mut action = CleanerAction::None;
 
@@ -855,28 +858,135 @@ pub fn show_cleaner_sticky_bar(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                    if is_cleaning {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                egui::RichText::new("Memproses pembersihan...")
-                                    .font(bold_font(12.5))
-                                    .color(if is_permanent {
-                                        STATUS_ROSE
+                    if is_cleaning || is_scanning {
+                        let default_kind = if is_scanning {
+                            CleanerProgressKind::Scan
+                        } else if is_permanent {
+                            CleanerProgressKind::Permanent
+                        } else {
+                            CleanerProgressKind::RecycleBin
+                        };
+                        let kind = progress.map(|p| p.kind).unwrap_or(default_kind);
+                        let accent = match kind {
+                            CleanerProgressKind::Permanent => STATUS_ROSE,
+                            CleanerProgressKind::RecycleBin => STATUS_EMERALD,
+                            CleanerProgressKind::DryRun | CleanerProgressKind::Scan => ACCENT_CYAN,
+                        };
+                        let cancelling = progress.map(|p| p.cancelled).unwrap_or(false);
+
+                        // Tombol Batal di ujung paling kanan
+                        let cancel_label = if cancelling { "Membatalkan..." } else { "Batal" };
+                        let cancel_btn = egui::Button::new(
+                            egui::RichText::new(cancel_label)
+                                .font(bold_font(12.0))
+                                .color(if cancelling { TEXT_MUTED } else { STATUS_ROSE }),
+                        )
+                        .fill(if cancelling {
+                            BG_INSET
+                        } else {
+                            with_alpha(STATUS_ROSE, 20)
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if cancelling {
+                                BORDER_SUBTLE
+                            } else {
+                                with_alpha(STATUS_ROSE, 95)
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(if cancelling { 112.0 } else { 76.0 }, 34.0));
+                        let cancel_resp = ui.add_enabled(!cancelling, cancel_btn);
+                        if !cancelling && cancel_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if cancel_resp.clicked() {
+                            action = CleanerAction::CancelOperation;
+                        }
+
+                        // Kolom Progress Bar + Info Ringkas Live
+                        let bar_w = ui.available_width().clamp(240.0, 460.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(bar_w, 44.0),
+                            egui::Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                let (pct, frac, status_line) = if let Some(snap) = progress {
+                                    let p = snap.percent();
+                                    let f = snap.fraction();
+                                    let tgt = truncate_label(&snap.current_target, 24);
+                                    let line = if snap.kind == CleanerProgressKind::Scan {
+                                        if snap.targets_total > 0 {
+                                            let cur_n =
+                                                (snap.targets_done + 1).min(snap.targets_total);
+                                            if tgt.is_empty() {
+                                                format!(
+                                                    "{p}% • Memindai target ({cur_n}/{}) • {} file",
+                                                    snap.targets_total,
+                                                    format_count(snap.files_done)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{p}% • Memindai {tgt} ({cur_n}/{})",
+                                                    snap.targets_total
+                                                )
+                                            }
+                                        } else {
+                                            "Memindai target pembersih...".to_owned()
+                                        }
                                     } else {
-                                        ACCENT_CYAN
-                                    }),
-                            );
-                        });
-                    } else if is_scanning {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                egui::RichText::new("Memindai target...")
-                                    .font(bold_font(12.5))
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
+                                        let done_f =
+                                            snap.files_done.saturating_add(snap.skipped_locked);
+                                        let prefix = if tgt.is_empty() {
+                                            snap.kind_label().to_owned()
+                                        } else {
+                                            tgt
+                                        };
+                                        if snap.files_total > 0 {
+                                            format!(
+                                                "{p}% • {prefix} • {}/{} file • {}",
+                                                format_count(done_f),
+                                                format_count(snap.files_total),
+                                                format_bytes(snap.bytes_done)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{p}% • {prefix} • {} file • {}",
+                                                format_count(done_f),
+                                                format_bytes(snap.bytes_done)
+                                            )
+                                        }
+                                    };
+                                    (p, f, line)
+                                } else {
+                                    let fallback = if is_scanning {
+                                        "Memindai target pembersih..."
+                                    } else {
+                                        "Memproses pembersihan..."
+                                    };
+                                    (0, 0.0, fallback.to_owned())
+                                };
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spinner();
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(status_line)
+                                                .font(bold_font(11.5))
+                                                .color(if cancelling {
+                                                    STATUS_AMBER
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+
+                                paint_compact_progress_bar(ui, bar_w, 8.0, frac, accent, pct == 0);
+                            },
+                        );
                     } else {
                         let primary_label = if is_permanent {
                             "Hapus Permanen..."
@@ -1119,31 +1229,44 @@ pub fn show_clean_report_modal(ctx: &egui::Context, report_slot: &mut Option<Cle
         return false;
     };
 
-    let (accent, heading, subtitle) = match report.mode {
-        CleanMode::DryRun => (
-            ACCENT_CYAN,
-            "Hasil Simulasi (Dry-Run)",
-            format!(
-                "Simulasi {} target selesai — tidak ada file yang dihapus atau diubah pada disk Anda.",
-                report.targets_count
+    let (accent, heading, subtitle) = if report.cancelled {
+        (
+            STATUS_AMBER,
+            if report.mode == CleanMode::DryRun {
+                "Simulasi Dibatalkan"
+            } else {
+                "Pembersihan Dibatalkan Sebagian"
+            },
+            "Proses dihentikan oleh pengguna sebelum selesai. Berikut rincian berkas yang sudah sempat diproses."
+                .to_owned(),
+        )
+    } else {
+        match report.mode {
+            CleanMode::DryRun => (
+                ACCENT_CYAN,
+                "Hasil Simulasi (Dry-Run)",
+                format!(
+                    "Simulasi {} target selesai — tidak ada file yang dihapus atau diubah pada disk Anda.",
+                    report.targets_count
+                ),
             ),
-        ),
-        CleanMode::RecycleBin => (
-            STATUS_EMERALD,
-            "Pembersihan Selesai",
-            format!(
-                "Pembersihan {} target selesai — file telah dipindahkan ke Recycle Bin dan masih dapat dipulihkan.",
-                report.targets_count
+            CleanMode::RecycleBin => (
+                STATUS_EMERALD,
+                "Pembersihan Selesai",
+                format!(
+                    "Pembersihan {} target selesai — file telah dipindahkan ke Recycle Bin dan masih dapat dipulihkan.",
+                    report.targets_count
+                ),
             ),
-        ),
-        CleanMode::Permanent => (
-            STATUS_ROSE,
-            "Pembersihan Permanen Selesai",
-            format!(
-                "Penghapusan permanen {} target telah selesai dengan perlindungan guardrail keamanan & Whitelist.",
-                report.targets_count
+            CleanMode::Permanent => (
+                STATUS_ROSE,
+                "Pembersihan Permanen Selesai",
+                format!(
+                    "Penghapusan permanen {} target telah selesai dengan perlindungan guardrail keamanan & Whitelist.",
+                    report.targets_count
+                ),
             ),
-        ),
+        }
     };
 
     let is_dry = report.mode == CleanMode::DryRun;
@@ -1869,4 +1992,69 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).font(bold_font(10.0)).color(color));
         });
+}
+
+trait ProgressKindLabel {
+    fn kind_label(&self) -> &'static str;
+}
+
+impl ProgressKindLabel for CleanerProgressSnapshot {
+    fn kind_label(&self) -> &'static str {
+        match self.kind {
+            CleanerProgressKind::Scan => "Memindai",
+            CleanerProgressKind::DryRun => "Simulasi",
+            CleanerProgressKind::RecycleBin => "Membersihkan",
+            CleanerProgressKind::Permanent => "Menghapus",
+        }
+    }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// Menggambar progress bar ramping dengan animasi shimmer halus saat tahap inisialisasi (`indeterminate`).
+pub fn paint_compact_progress_bar(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    fraction: f32,
+    accent: Color32,
+    indeterminate: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    let rad = CornerRadius::same((height * 0.5).round() as u8);
+    painter.rect_filled(rect, rad, BG_INSET);
+    painter.rect_stroke(
+        rect,
+        rad,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+
+    let clamped = fraction.clamp(0.0, 1.0);
+    if indeterminate && clamped < 0.03 {
+        let t = ui.input(|i| i.time) as f32;
+        let phase = (t * 0.85) % 1.0;
+        let seg_w = (rect.width() * 0.28).max(24.0);
+        let start_x = rect.left() - seg_w + phase * (rect.width() + seg_w);
+        let x0 = start_x.max(rect.left());
+        let x1 = (start_x + seg_w).min(rect.right());
+        if x1 > x0 {
+            let seg = egui::Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()));
+            painter.rect_filled(seg, rad, with_alpha(accent, 200));
+        }
+    } else if clamped > 0.0 {
+        let fill_w = (rect.width() * clamped).max(height);
+        let fill_rect =
+            egui::Rect::from_min_size(rect.min, vec2(fill_w.min(rect.width()), rect.height()));
+        painter.rect_filled(fill_rect, rad, accent);
+    }
 }

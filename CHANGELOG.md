@@ -10,6 +10,25 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.8.0] - 2027-01-02
+
+### Ditambahkan
+- **Changelog Terstruktur di Pemberitahuan Update:**
+  - Notifikasi **Toast**, **Banner Update**, dan **Modal Pembaruan** kini otomatis menampilkan sorotan & daftar lengkap perubahan dari `CHANGELOG.md` (termasuk seluruh versi antara versi terpasang hingga versi terbaru) dengan badge kategori berwarna (**Ditambahkan**, **Diubah**, **Diperbaiki**, **Keamanan**), tipografi judul tebal rapi tanpa sintaks Markdown mentah, serta tampilan changelog versi saat ini ketika sudah menggunakan versi terbaru.
+  - Workflow GitHub Actions (`release.yml`) otomatis mengekstrak bagian versi terkait dari `CHANGELOG.md` sebagai catatan resmi GitHub Releases.
+- **Progres Pembersihan & Pengosongan Recycle Bin Live:**
+  - Progress bar ringkas langsung di bar footer bawah **Tab Pembersih** untuk aksi **Bersihkan (Recycle Bin)**, **Hapus Permanen**, **Simulasi (Dry-Run)**, dan **Pindai Target**, menampilkan persentase, nama target aktif, jumlah file, dan ukuran yang sudah diproses tanpa menggeser layout daftar target.
+  - Tombol **Batal** (*graceful cancel*) di samping progress bar untuk menghentikan pembersihan/pemindaian secara aman di tengah proses sambil tetap menampilkan modal ringkasan hasil parsial dan mencatatnya ke Riwayat.
+  - Progres asinkron inline pada kartu **Recycle Bin Windows** di **Tab Pemeliharaan** (mengosongkan per drive + polling `SHQueryRecycleBinW` di latar belakang sehingga UI tetap responsif) serta badge persentase live pada item **Pembersih** & **Pemeliharaan** di sidebar kiri saat berpindah tab.
+
+### Diubah
+- **Warna Titik & Segmen Grafik Suhu Sesuai Status:** Titik pada grafik **Log Suhu Drive** (dan mini-sparkline Dasbor) hanya ditempatkan saat terjadi perubahan suhu (`Δ ≠ 0`) serta di titik ujung terbaru agar garis datar tetap bersih, dan otomatis diwarnai sesuai status suhu (**Normal** hijau, **Hangat** kuning/amber, **Panas** merah), lengkap dengan highlight *hover crosshair*, legenda status suhu, dan garis panduan putus-putus ambang **Hangat** & **Panas**.
+
+### Diperbaiki
+- **Zona Waktu Lokal pada Log Suhu & Riwayat:** Mengonversi tampilan tanggal/jam dari UTC menjadi **waktu lokal Windows** (`SystemTimeToTzSpecificLocalTime`) di seluruh aplikasi (`YYYY-MM-DD HH:MM` di Riwayat/Preview/Duplikat, serta presisi detik `YYYY-MM-DD HH:MM:SS` dan label sumbu grafik `HH:MM:SS` pada Log Suhu Drive).
+
+---
+
 ## [1.7.0] - 2027-01-02
 
 ### Ditambahkan
@@ -137,7 +156,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...v1.5.0
