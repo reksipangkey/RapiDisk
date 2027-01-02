@@ -3,6 +3,7 @@ use crate::core::cleaner::CleanTarget;
 use crate::core::config::RapiDiskConfig;
 use crate::core::drives::DriveInfo;
 use crate::core::history::HistoryStore;
+use crate::core::temp_log::TempLogStore;
 use crate::core::updater::current_app_version;
 use crate::ui::analyzer_view::{show_analyzer_view, AnalyzerAction, AnalyzerState};
 use crate::ui::cleaner_view::{show_cleaner_content, CleanerAction, CleanerUiInputs};
@@ -44,6 +45,7 @@ pub fn show_main_content(
     fast_copy: &mut FastCopyUiState,
     maintenance: &mut MaintenanceUiState,
     history_store: &HistoryStore,
+    temp_log: &TempLogStore,
     history_ui: &mut HistoryUiState,
     dashboard_anim: &DashboardAnimState,
     update_ui: &UpdateUiState,
@@ -117,6 +119,7 @@ pub fn show_main_content(
                             ui,
                             drives,
                             targets,
+                            temp_log,
                             is_admin,
                             is_scanning,
                             history_store.total_reclaimed_bytes(),
@@ -177,7 +180,8 @@ pub fn show_main_content(
                         }
                     }
                     NavTab::History => {
-                        let act = show_history_view(ui, history_store, history_ui);
+                        let act =
+                            show_history_view(ui, history_store, temp_log, history_ui, is_admin);
                         if !matches!(act, HistoryAction::None) {
                             out = MainContentAction::History(act);
                         }

@@ -70,7 +70,7 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebVi
 
 ### 1. Dasbor Drive (*Overview*)
 - Pemantauan real-time seluruh drive lokal/USB dengan **Donut Gauge** melingkar beranimasi (`egui::Painter`) dan indikator kesehatan (**Sehat** ≥ 25%, **Waspada** 15%–24%, **Kritis** < 15%).
-- **Informasi Suhu Disk Real-Time:** Pembacaan sensor NVMe/SATA via Pure Win32 IOCTL (`StorageDeviceTemperatureProperty` + fallback `SMART_RCV_DRIVE_DATA`) dengan badge pill termometer berwarna status (*Normal / Hangat / Panas*), tooltip detail hardware (model SSD/HDD, `PhysicalDriveN`, tipe bus, ambang batas), auto-refresh ringan tiap 5 detik di Mode Admin, serta Toast peringatan 1× bila disk terlalu panas.
+- **Informasi & Log Suhu Disk Real-Time:** Pembacaan sensor NVMe/SATA via Pure Win32 IOCTL (`StorageDeviceTemperatureProperty` + NVMe Log Page `0x02` + fallback `SMART_RCV_DRIVE_DATA`) dengan badge pill termometer, **mini-sparkline + Min/Maks & tren 1 menit** pada tiap kartu drive, perekaman kontinu tiap 5 detik lintas semua tab ke `%APPDATA%\RapiDisk\temp_log.json` (*rolling* 24 jam), serta Toast peringatan suhu panas & lonjakan cepat (`≥ +8 °C / 1 mnt`).
 - **Hero Card "Potensi Optimasi"** menampilkan animasi *count-up* KPI, bar komposisi kategori (*Aman*, *Browser & Kreatif*, *Sistem*), serta **Total Pernah Dihemat** kumulatif lintas sesi.
 
 ### 2. Pembersih Terkurasi Dinamis (*Dynamic Cleaner*)
@@ -103,8 +103,9 @@ Dikompilasi menjadi 1 file <code>.exe</code> native (~5 MB) tanpa Node.js, WebVi
 - **WinSxS Cleanup (`DISM`)** hybrid UAC, **Disk Cleanup (`cleanmgr`)**, **Storage Sense**, **Recycle Bin**, dan **Cek Status Compact OS** (`compact /compactos:query`).
 - **Auto-Relokasi Cache Developer (`npm` & `pnpm`)** ke drive paling lega (dengan pratinjau perintah, verifikasi otomatis, dan pembersihan opsional cache lama di `C:`), serta panduan + pintasan untuk **Adobe Media Cache** dan **Google DriveFS**.
 
-### 7. Riwayat & Log Aktivitas
-- Pencatatan permanen ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi (*Dry-Run*, *Recycle Bin*, *Permanen*, *Hapus Analyzer*, *Hapus Duplikat*, *Relokasi*, *Pemeliharaan*, *Salin Cepat*), tombol **Salin Log**, dan pintasan folder konfigurasi.
+### 7. Riwayat Aktivitas & Log Suhu Drive
+- **Log Aktivitas:** Pencatatan permanen ke `%APPDATA%\RapiDisk\history.json` lengkap dengan filter jenis aksi (*Dry-Run*, *Recycle Bin*, *Permanen*, *Hapus Analyzer*, *Hapus Duplikat*, *Relokasi*, *Pemeliharaan*, *Salin Cepat*), tombol **Salin Log**, dan pintasan folder konfigurasi.
+- **Log Suhu Drive:** Grafik garis multi-disk interaktif (*hover crosshair* per waktu), filter disk & rentang waktu (*15 Menit / 1 Jam / 6 Jam / 24 Jam*), 4 KPI (*Saat Ini*, *Minimum*, *Rata-Rata*, *Puncak*), tabel perubahan suhu (`Δ ≠ 0`), serta tombol **Ekspor CSV** dan **Salin Log**.
 
 ---
 
@@ -141,16 +142,16 @@ Tekan **`?`** atau **`F1`** kapan saja di dalam aplikasi (atau klik tombol **`?`
 
 ### Perintah
 ```powershell
-# Jalankan seluruh unit test (70 tests)
+# Jalankan seluruh unit test (74 tests)
 cargo test
 
-# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5,5 MB)
+# Build rilis teroptimasi (menghasilkan 1 file target\release\rapidisk.exe ~5,6 MB)
 cargo build --release
 
 # (Opsional) Build Installer Windows (.exe) menggunakan Inno Setup 6
-iscc /DMyAppVersion=1.6.0 installer\rapidisk.iss
+iscc /DMyAppVersion=1.7.0 installer\rapidisk.iss
 ```
-Hasil installer tersimpan di `installer\dist\RapiDisk-v1.6.0-setup-x64.exe`.
+Hasil installer tersimpan di `installer\dist\RapiDisk-v1.7.0-setup-x64.exe`.
 
 ---
 

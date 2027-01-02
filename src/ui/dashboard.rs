@@ -2,6 +2,7 @@ use crate::core::cleaner::{CleanTarget, CleanerCategory};
 use crate::core::disk_temp::{DiskHardwareInfo, DiskTempHealth, DiskTempStatus};
 use crate::core::drives::{DriveHealth, DriveInfo};
 use crate::core::format::{format_bytes, format_count};
+use crate::core::temp_log::{now_unix_secs, DiskTempSeries, TempLogStore};
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
     bold_font, card_frame, inset_frame, mono_font, with_alpha, ACCENT_CYAN, BG_CANVAS, BG_CARD,
@@ -82,6 +83,7 @@ pub enum DashboardAction {
     RequestAdminMode,
     OpenDriveExplorer(PathBuf),
     AnalyzeDrive(PathBuf),
+    OpenTempLog(Option<String>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,6 +91,7 @@ pub fn show_dashboard(
     ui: &mut egui::Ui,
     drives: &[DriveInfo],
     targets: &[CleanTarget],
+    temp_log: &TempLogStore,
     is_admin: bool,
     is_scanning: bool,
     cumulative_reclaimed_bytes: u64,
@@ -331,7 +334,8 @@ pub fn show_dashboard(
                 for (i, drive) in row.iter().enumerate() {
                     let global_idx = row_idx * col_count + i;
                     let factor = anim.drive_factor(global_idx);
-                    if let Some(drv_act) = drive_card(&mut cols[i], drive, factor) {
+                    let series = temp_log.series_for_drive(drive);
+                    if let Some(drv_act) = drive_card(&mut cols[i], drive, series, factor) {
                         action = drv_act;
                     }
                 }
@@ -343,7 +347,12 @@ pub fn show_dashboard(
     action
 }
 
-fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<DashboardAction> {
+fn drive_card(
+    ui: &mut egui::Ui,
+    drive: &DriveInfo,
+    temp_series: Option<&DiskTempSeries>,
+    anim_factor: f32,
+) -> Option<DashboardAction> {
     let mut act = None;
     let health_color = match drive.health {
         DriveHealth::Healthy => STATUS_EMERALD,
@@ -439,7 +448,19 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<
             });
         });
 
-        ui.add_space(14.0);
+        // Mini-grafik riwayat suhu & Min/Maks (tampil saat suhu tersedia di Mode Admin)
+        if let (DiskTempStatus::Available(reading), Some(series)) =
+            (&drive.hardware.temp, temp_series)
+        {
+            if !series.samples.is_empty() {
+                ui.add_space(10.0);
+                if drive_temp_sparkline_strip(ui, series, reading.health) {
+                    act = Some(DashboardAction::OpenTempLog(Some(series.disk_key.clone())));
+                }
+            }
+        }
+
+        ui.add_space(12.0);
 
         // Footer kartu: Tombol Analisis & Explorer di kiri, Badge Suhu Disk di kanan
         ui.horizontal(|ui| {
@@ -450,8 +471,15 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<
                 act = Some(DashboardAction::OpenDriveExplorer(drive.root_path.clone()));
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if drive_temp_badge(ui, &drive.hardware) {
-                    act = Some(DashboardAction::RequestAdminMode);
+                match drive_temp_badge(ui, &drive.hardware) {
+                    TempBadgeClick::None => {}
+                    TempBadgeClick::RequestAdmin => {
+                        act = Some(DashboardAction::RequestAdminMode);
+                    }
+                    TempBadgeClick::OpenLog => {
+                        let key = temp_series.map(|s| s.disk_key.clone());
+                        act = Some(DashboardAction::OpenTempLog(key));
+                    }
                 }
             });
         });
@@ -460,9 +488,148 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, anim_factor: f32) -> Option<
     act
 }
 
+enum TempBadgeClick {
+    None,
+    RequestAdmin,
+    OpenLog,
+}
+
+/// Strip ringkas grafik sparkline suhu + Min/Maks + tren 1 menit pada kartu drive Dasbor.
+/// Klik untuk langsung membuka grafik & log suhu lengkap di Tab Riwayat & Log.
+fn drive_temp_sparkline_strip(
+    ui: &mut egui::Ui,
+    series: &DiskTempSeries,
+    health: DiskTempHealth,
+) -> bool {
+    let now = now_unix_secs();
+    let Some(stats) = series.stats_for_window(Some(3600), now) else {
+        return false;
+    };
+
+    let line_color = match health {
+        DiskTempHealth::Normal => STATUS_EMERALD,
+        DiskTempHealth::Warm => STATUS_AMBER,
+        DiskTempHealth::Hot => STATUS_ROSE,
+    };
+
+    let desired = vec2(ui.available_width(), 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(7),
+        if hovered { BG_CARD_HOVER } else { BG_INSET },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(
+            1.0_f32,
+            if hovered {
+                with_alpha(line_color, 110)
+            } else {
+                BORDER_SUBTLE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+
+    // Teks kanan: Min / Maks + delta 1 mnt
+    let delta_text = match stats.delta_1m {
+        Some(d) if d > 0 => format!(" +{d}°"),
+        Some(d) if d < 0 => format!(" {d}°"),
+        _ => String::new(),
+    };
+    let delta_color = match stats.delta_1m {
+        Some(d) if d >= 6 => STATUS_ROSE,
+        Some(d) if d >= 2 => STATUS_AMBER,
+        Some(d) if d <= -2 => STATUS_EMERALD,
+        _ => TEXT_MUTED,
+    };
+
+    let minmax_str = format!("Min {}°  Maks {}°", stats.min_c, stats.max_c);
+    let mm_galley = painter.layout_no_wrap(minmax_str, mono_font(10.0), TEXT_SECONDARY);
+    let delta_galley = if !delta_text.is_empty() {
+        Some(painter.layout_no_wrap(delta_text, bold_font(10.0), delta_color))
+    } else {
+        None
+    };
+
+    let right_pad = 8.0;
+    let delta_w = delta_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let text_total_w = mm_galley.size().x + delta_w + 10.0;
+
+    if let Some(dg) = delta_galley {
+        painter.galley(
+            pos2(rect.right() - right_pad - dg.size().x, rect.center().y - dg.size().y * 0.5),
+            dg,
+            Color32::TRANSPARENT,
+        );
+    }
+    painter.galley(
+        pos2(
+            rect.right() - right_pad - delta_w - mm_galley.size().x,
+            rect.center().y - mm_galley.size().y * 0.5,
+        ),
+        mm_galley,
+        Color32::TRANSPARENT,
+    );
+
+    // Area Sparkline di sisi kiri
+    let spark_rect = egui::Rect::from_min_max(
+        pos2(rect.left() + 8.0, rect.top() + 5.0),
+        pos2(
+            (rect.right() - right_pad - text_total_w).max(rect.left() + 28.0),
+            rect.bottom() - 5.0,
+        ),
+    );
+    let recent_start = series.samples.len().saturating_sub(36);
+    let recent = &series.samples[recent_start..];
+    if recent.len() >= 2 && spark_rect.width() >= 18.0 {
+        let lo = (stats.min_c as f32 - 2.0).min(stats.current_c as f32 - 2.0);
+        let hi = (stats.max_c as f32 + 2.0).max(lo + 6.0);
+        let span = (hi - lo).max(1.0);
+        let n = (recent.len() - 1) as f32;
+
+        let mut pts = Vec::with_capacity(recent.len());
+        for (idx, s) in recent.iter().enumerate() {
+            let x = spark_rect.left() + (idx as f32 / n) * spark_rect.width();
+            let norm = ((s.temp_c as f32 - lo) / span).clamp(0.0, 1.0);
+            let y = spark_rect.bottom() - norm * spark_rect.height();
+            pts.push(pos2(x, y));
+        }
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(3.0_f32, with_alpha(line_color, 40)),
+        ));
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5_f32, line_color)));
+        if let Some(&last_pt) = pts.last() {
+            painter.circle_filled(last_pt, 2.5, line_color);
+        }
+    } else if let Some(s) = recent.last() {
+        painter.line_segment(
+            [
+                pos2(spark_rect.left(), spark_rect.center().y),
+                pos2(spark_rect.right(), spark_rect.center().y),
+            ],
+            Stroke::new(1.2_f32, with_alpha(line_color, 130)),
+        );
+        let _ = s;
+    }
+
+    let resp = resp.on_hover_text(
+        "Riwayat suhu 1 jam terakhir (auto-record tiap 5 dtk di semua tab).\nKlik untuk membuka grafik detail & tabel log suhu.",
+    );
+    resp.clicked()
+}
+
 /// Badge pill suhu disk di sudut kanan bawah kartu drive lengkap dengan tooltip detail hardware.
-/// Mengembalikan `true` apabila pengguna mengeklik pill `"Suhu (Admin)"` pada Mode Standar.
-fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
+fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> TempBadgeClick {
     match &hw.temp {
         DiskTempStatus::Available(reading) => {
             let color = match reading.health {
@@ -475,10 +642,17 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                 .painter()
                 .layout_no_wrap(label, mono_font(12.0), color);
             let desired = vec2(galley.size().x + 30.0, 28.0);
-            let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
 
             let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(7), with_alpha(color, 22));
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(7),
+                with_alpha(color, if resp.hovered() { 36 } else { 22 }),
+            );
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(7),
@@ -496,7 +670,7 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                 Color32::TRANSPARENT,
             );
 
-            resp.on_hover_ui(|ui| {
+            let resp = resp.on_hover_ui(|ui| {
                 ui.set_max_width(300.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(
@@ -556,7 +730,7 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "Sumber: {} • Auto-refresh 5 dtk",
+                        "Sumber: {} • Klik untuk buka Log Suhu",
                         reading.source.label()
                     ))
                     .size(10.5)
@@ -564,7 +738,11 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                 );
             });
 
-            false
+            if resp.clicked() {
+                TempBadgeClick::OpenLog
+            } else {
+                TempBadgeClick::None
+            }
         }
         DiskTempStatus::RequiresAdmin => {
             let label = "Suhu (Admin)";
@@ -630,7 +808,11 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                     );
                 }
             });
-            resp.clicked()
+            if resp.clicked() {
+                TempBadgeClick::RequestAdmin
+            } else {
+                TempBadgeClick::None
+            }
         }
         DiskTempStatus::Unavailable => {
             let desired = vec2(52.0, 28.0);
@@ -678,7 +860,7 @@ fn drive_temp_badge(ui: &mut egui::Ui, hw: &DiskHardwareInfo) -> bool {
                     .color(TEXT_MUTED),
                 );
             });
-            false
+            TempBadgeClick::None
         }
     }
 }

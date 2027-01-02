@@ -10,6 +10,17 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.7.0] - 2027-01-02
+
+### Ditambahkan
+- **Log & Grafik Pemantauan Kenaikan Suhu Drive:**
+  - Perekaman suhu disk fisik kontinu di latar belakang setiap **5 detik lintas semua tab** saat Mode Admin aktif (sehingga kenaikan suhu selama **Salin Cepat**, **File Duplikat**, dan **Analisis Disk** ikut terekam penuh) dengan penyimpanan rolling 24 jam (maks. 2.000 sampel/disk) ke `%APPDATA%\RapiDisk\temp_log.json` yang ditulis berkala tiap 30 detik & saat aplikasi ditutup.
+  - **Mini-Sparkline & Min/Maks pada Kartu Drive Dasbor:** Menampilkan kurva tren suhu live, nilai Min/Maks 1 jam terakhir, dan delta kenaikan 1 menit (`+4°`); mengeklik grafik mini atau badge suhu langsung membuka grafik detail disk terkait.
+  - **Sub-Tab "Log Suhu Drive" di Tab Riwayat & Log:** Grafik garis multi-disk interaktif (*hover crosshair* per waktu + garis ambang batas Panas), filter disk & rentang waktu (*15 Menit / 1 Jam / 6 Jam / 24 Jam*), 4 KPI (*Saat Ini*, *Minimum*, *Rata-Rata*, *Puncak*), tabel catatan log dengan filter *"Hanya saat suhu berubah (`Δ ≠ 0`)"*, serta tombol **Ekspor CSV**, **Salin Log**, dan **Bersihkan**.
+  - **Peringatan Lonjakan Suhu Cepat:** Notifikasi Toast otomatis apabila suhu disk naik `≥ 8 °C` dalam 1 menit (dengan *cooldown* 5 menit per disk fisik).
+
+---
+
 ## [1.6.0] - 2027-01-01
 
 ### Ditambahkan
@@ -126,7 +137,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.3.0...v1.4.0

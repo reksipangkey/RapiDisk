@@ -14,4 +14,5 @@ pub mod relocate;
 pub mod safety;
 pub mod scanner;
 pub mod shell_integration;
+pub mod temp_log;
 pub mod updater;

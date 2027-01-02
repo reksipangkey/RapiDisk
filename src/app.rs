@@ -37,6 +37,7 @@ use crate::core::shell_integration::{
     install_explorer_menu, query_explorer_menu_status, read_clipboard_files, spawn_ipc_server,
     uninstall_explorer_menu, CliLaunchCommand, DEFAULT_IPC_PIPE_NAME,
 };
+use crate::core::temp_log::{load_temp_log, now_unix_secs, save_temp_log, TempLogStore};
 use crate::core::updater::{
     check_latest_release, current_app_version, download_and_verify_installer, launch_installer,
     open_url_in_browser, ReleaseInfo, UpdateDownloadProgress,
@@ -55,7 +56,7 @@ use crate::ui::duplicates_view::{
 };
 use crate::ui::dwm::apply_dark_titlebar;
 use crate::ui::fast_copy_view::{FastCopyAction, FastCopyUiState};
-use crate::ui::history_view::{HistoryAction, HistoryUiState};
+use crate::ui::history_view::{HistoryAction, HistorySubTab, HistoryUiState};
 use crate::ui::icons::IconKind;
 use crate::ui::maintenance_view::{MaintenanceAction, MaintenanceUiState};
 use crate::ui::preview_panel::{
@@ -232,14 +233,17 @@ pub struct RapiDiskApp {
     fast_copy: FastCopyUiState,
     maintenance: MaintenanceUiState,
     history_store: HistoryStore,
+    temp_log: TempLogStore,
     history_ui: HistoryUiState,
     dashboard_anim: DashboardAnimState,
     shortcuts_modal_open: bool,
     pending_page_scroll_y: f32,
     update_ui: UpdateUiState,
     last_temp_poll: Instant,
+    last_temp_log_save: Instant,
     is_polling_temps: bool,
     warned_hot_disks: HashSet<u32>,
+    spike_cooldowns: HashMap<String, Instant>,
     last_shell_batch_at: Option<Instant>,
     toasts: ToastManager,
     brand_icon: Option<egui::TextureHandle>,
@@ -269,6 +273,7 @@ impl RapiDiskApp {
         let config = load_config();
         let targets = build_all_targets(&config);
         let history_store = load_history();
+        let temp_log = load_temp_log();
         let (bg_tx, bg_rx) = mpsc::channel();
 
         let mut analyzer = AnalyzerState::default();
@@ -305,14 +310,17 @@ impl RapiDiskApp {
             fast_copy,
             maintenance,
             history_store,
+            temp_log,
             history_ui: HistoryUiState::default(),
             dashboard_anim: DashboardAnimState::new(),
             shortcuts_modal_open: false,
             pending_page_scroll_y: 0.0,
             update_ui: UpdateUiState::default(),
             last_temp_poll: Instant::now(),
+            last_temp_log_save: Instant::now(),
             is_polling_temps: false,
             warned_hot_disks: HashSet::new(),
+            spike_cooldowns: HashMap::new(),
             last_shell_batch_at: None,
             toasts: ToastManager::default(),
             brand_icon,
@@ -328,6 +336,7 @@ impl RapiDiskApp {
             ipc_ctx.request_repaint();
         });
 
+        app.record_temp_samples_and_alerts(true);
         app.check_hot_disk_warnings();
         app.start_background_scan(&cc.egui_ctx, false);
         if app.config.auto_check_updates {
@@ -952,6 +961,7 @@ impl RapiDiskApp {
                     self.is_scanning = false;
                     self.drives = drives;
                     self.last_temp_poll = Instant::now();
+                    self.record_temp_samples_and_alerts(false);
                     self.check_hot_disk_warnings();
                     self.maintenance.recycle_bin_size = recycle_bin.0;
                     self.maintenance.recycle_bin_items = recycle_bin.1;
@@ -1422,6 +1432,7 @@ impl RapiDiskApp {
                             drv.hardware = hw;
                         }
                     }
+                    self.record_temp_samples_and_alerts(false);
                     self.check_hot_disk_warnings();
                 }
                 BgEvent::DuplicateScanFinished { result } => {
@@ -1744,6 +1755,55 @@ impl RapiDiskApp {
             let _ = tx.send(BgEvent::DiskTempsUpdated { readings });
             repaint_ctx.request_repaint();
         });
+    }
+
+    fn record_temp_samples_and_alerts(&mut self, force_save: bool) {
+        if !self.is_admin || self.drives.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let spikes = self.temp_log.record_snapshot(&self.drives, now);
+
+        let mut any_spike_notified = false;
+        for alert in spikes {
+            let can_notify = self
+                .spike_cooldowns
+                .get(&alert.disk_key)
+                .map(|last| last.elapsed() >= Duration::from_secs(300))
+                .unwrap_or(true);
+            if can_notify {
+                self.spike_cooldowns
+                    .insert(alert.disk_key.clone(), Instant::now());
+                any_spike_notified = true;
+                let drvs = if alert.letters.is_empty() {
+                    alert.disk_key.clone()
+                } else {
+                    alert.letters.join(", ")
+                };
+                let model_suffix = alert
+                    .model
+                    .as_deref()
+                    .map(|m| format!(" ({m})"))
+                    .unwrap_or_default();
+                self.toasts.warning(
+                    format!("Lonjakan Suhu Disk (+{} °C / 1 mnt)", alert.delta_c),
+                    Some(format!(
+                        "Drive {drvs}{model_suffix} naik cepat dari {} °C ke {} °C. Pantau di Riwayat → Log Suhu.",
+                        alert.from_c, alert.to_c
+                    )),
+                );
+            }
+        }
+
+        // Simpan berkala ke temp_log.json setiap 30 detik (atau segera saat lonjakan) agar tulis SSD minim
+        if force_save
+            || any_spike_notified
+            || self.last_temp_log_save.elapsed() >= Duration::from_secs(30)
+        {
+            if save_temp_log(&self.temp_log).is_ok() {
+                self.last_temp_log_save = Instant::now();
+            }
+        }
     }
 
     fn check_hot_disk_warnings(&mut self) {
@@ -2313,6 +2373,46 @@ impl RapiDiskApp {
                     "Riwayat Dibersihkan",
                     Some("Seluruh entri di history.json telah dihapus.".to_owned()),
                 );
+            }
+            HistoryAction::ExportTempCsv(csv_text) => {
+                let target_dir = std::env::var_os("USERPROFILE")
+                    .map(|u| PathBuf::from(u).join("Documents"))
+                    .filter(|d| d.exists())
+                    .unwrap_or_else(config_dir);
+                let _ = std::fs::create_dir_all(&target_dir);
+                let file_name = format!("RapiDisk-LogSuhu-{}.csv", now_unix_secs());
+                let dest = target_dir.join(file_name);
+                match std::fs::write(&dest, csv_text) {
+                    Ok(()) => {
+                        self.toasts.success(
+                            "Log Suhu Diekspor ke CSV",
+                            Some(format!("Tersimpan di {}", dest.display())),
+                        );
+                        let _ = open_select_in_explorer(&dest);
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .error("Gagal Mengekspor CSV Suhu", Some(err.to_string()));
+                    }
+                }
+            }
+            HistoryAction::CopyTempLog(text) => {
+                ctx.copy_text(text);
+                self.toasts.success(
+                    "Log Suhu Disalin",
+                    Some("Catatan log suhu drive berhasil disalin ke clipboard.".to_owned()),
+                );
+            }
+            HistoryAction::ClearTempLog => {
+                self.temp_log.clear();
+                let _ = save_temp_log(&self.temp_log);
+                self.toasts.info(
+                    "Log Suhu Dibersihkan",
+                    Some("Seluruh riwayat suhu di temp_log.json telah dihapus.".to_owned()),
+                );
+            }
+            HistoryAction::RequestAdminMode => {
+                self.request_admin_elevation(ctx);
             }
         }
     }
@@ -3028,8 +3128,8 @@ impl eframe::App for RapiDiskApp {
             self.start_relocation_overview_scan(ctx);
         }
 
-        // Auto-refresh suhu disk ringan tiap 5 detik khusus saat berada di Tab Dasbor (Mode Admin)
-        if self.active_tab == NavTab::Dashboard && self.is_admin && !self.drives.is_empty() {
+        // Perekaman suhu disk kontinu tiap 5 detik di SEMUA tab (Mode Admin) agar kenaikan saat Salin Cepat/Scan terekam penuh
+        if self.is_admin && !self.drives.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(5));
             if !self.is_polling_temps && self.last_temp_poll.elapsed() >= Duration::from_secs(5) {
                 self.start_temp_poll(ctx);
@@ -3188,6 +3288,7 @@ impl eframe::App for RapiDiskApp {
             &mut self.fast_copy,
             &mut self.maintenance,
             &self.history_store,
+            &self.temp_log,
             &mut self.history_ui,
             &self.dashboard_anim,
             &self.update_ui,
@@ -3220,6 +3321,11 @@ impl eframe::App for RapiDiskApp {
                 DashboardAction::AnalyzeDrive(root_path) => {
                     self.active_tab = NavTab::Analyzer;
                     self.start_analyzer_scan(ctx, root_path);
+                }
+                DashboardAction::OpenTempLog(disk_key) => {
+                    self.history_ui.sub_tab = HistorySubTab::TempLog;
+                    self.history_ui.temp_disk_filter = disk_key;
+                    self.switch_tab(NavTab::History);
                 }
             },
             MainContentAction::Cleaner(clean_act) => {
@@ -3294,5 +3400,11 @@ impl eframe::App for RapiDiskApp {
 
         // 7. Floating Toast Notifications
         self.toasts.show(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.temp_log.total_samples() > 0 {
+            let _ = save_temp_log(&self.temp_log);
+        }
     }
 }
