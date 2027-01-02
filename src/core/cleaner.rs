@@ -437,26 +437,37 @@ pub struct RecycleBinProgressSnapshot {
     pub initial_bytes: u64,
     pub remaining_items: u64,
     pub remaining_bytes: u64,
+    pub cleared_items_direct: u64,
+    pub cleared_bytes_direct: u64,
+    pub cancelled: bool,
 }
 
 impl RecycleBinProgressSnapshot {
     pub fn cleared_items(&self) -> u64 {
-        self.initial_items.saturating_sub(self.remaining_items)
+        let by_rem = self.initial_items.saturating_sub(self.remaining_items);
+        by_rem
+            .max(self.cleared_items_direct)
+            .min(self.initial_items.max(self.cleared_items_direct))
     }
 
     pub fn cleared_bytes(&self) -> u64 {
-        self.initial_bytes.saturating_sub(self.remaining_bytes)
+        let by_rem = self.initial_bytes.saturating_sub(self.remaining_bytes);
+        by_rem
+            .max(self.cleared_bytes_direct)
+            .min(self.initial_bytes.max(self.cleared_bytes_direct))
     }
 
-    /// Fraksi progres `0.0..=1.0` berdasarkan item/byte yang sudah berkurang atau drive selesai.
+    /// Fraksi progres `0.0..=1.0` berdasarkan item/byte terhapus (per-file paralel) atau drive selesai.
     pub fn fraction(&self) -> f32 {
-        let by_items = if self.initial_items > 0 {
-            self.cleared_items() as f32 / self.initial_items as f32
+        let total_i = self.initial_items.max(self.cleared_items_direct);
+        let total_b = self.initial_bytes.max(self.cleared_bytes_direct);
+        let by_items = if total_i > 0 {
+            self.cleared_items() as f32 / total_i as f32
         } else {
             0.0
         };
-        let by_bytes = if self.initial_bytes > 0 {
-            self.cleared_bytes() as f32 / self.initial_bytes as f32
+        let by_bytes = if total_b > 0 {
+            self.cleared_bytes() as f32 / total_b as f32
         } else {
             0.0
         };
@@ -473,16 +484,19 @@ impl RecycleBinProgressSnapshot {
     }
 }
 
-/// Handle progres bersama untuk pengosongan Recycle Bin secara asinkron.
+/// Handle progres bersama untuk pengosongan Recycle Bin paralel secara asinkron.
 #[derive(Clone)]
 pub struct RecycleBinProgress {
     active_drive: Arc<Mutex<String>>,
     drives_done: Arc<AtomicUsize>,
     drives_total: Arc<AtomicUsize>,
-    initial_items: u64,
-    initial_bytes: u64,
+    initial_items: Arc<AtomicU64>,
+    initial_bytes: Arc<AtomicU64>,
     remaining_items: Arc<AtomicU64>,
     remaining_bytes: Arc<AtomicU64>,
+    cleared_items_direct: Arc<AtomicU64>,
+    cleared_bytes_direct: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl RecycleBinProgress {
@@ -491,10 +505,13 @@ impl RecycleBinProgress {
             active_drive: Arc::new(Mutex::new("Recycle Bin".to_owned())),
             drives_done: Arc::new(AtomicUsize::new(0)),
             drives_total: Arc::new(AtomicUsize::new(0)),
-            initial_items,
-            initial_bytes,
+            initial_items: Arc::new(AtomicU64::new(initial_items)),
+            initial_bytes: Arc::new(AtomicU64::new(initial_bytes)),
             remaining_items: Arc::new(AtomicU64::new(initial_items)),
             remaining_bytes: Arc::new(AtomicU64::new(initial_bytes)),
+            cleared_items_direct: Arc::new(AtomicU64::new(0)),
+            cleared_bytes_direct: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -512,9 +529,31 @@ impl RecycleBinProgress {
         self.drives_done.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn ensure_totals_at_least(&self, min_items: u64, min_bytes: u64) {
+        self.initial_items.fetch_max(min_items, Ordering::Relaxed);
+        self.initial_bytes.fetch_max(min_bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_cleared(&self, items: u64, bytes: u64) {
+        if items > 0 {
+            self.cleared_items_direct.fetch_add(items, Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.cleared_bytes_direct.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
     pub fn update_remaining(&self, bytes: u64, items: u64) {
         self.remaining_bytes.store(bytes, Ordering::Relaxed);
         self.remaining_items.store(items, Ordering::Relaxed);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> RecycleBinProgressSnapshot {
@@ -527,10 +566,13 @@ impl RecycleBinProgress {
             active_drive,
             drives_done: self.drives_done.load(Ordering::Relaxed),
             drives_total: self.drives_total.load(Ordering::Relaxed),
-            initial_items: self.initial_items,
-            initial_bytes: self.initial_bytes,
+            initial_items: self.initial_items.load(Ordering::Relaxed),
+            initial_bytes: self.initial_bytes.load(Ordering::Relaxed),
             remaining_items: self.remaining_items.load(Ordering::Relaxed),
             remaining_bytes: self.remaining_bytes.load(Ordering::Relaxed),
+            cleared_items_direct: self.cleared_items_direct.load(Ordering::Relaxed),
+            cleared_bytes_direct: self.cleared_bytes_direct.load(Ordering::Relaxed),
+            cancelled: self.cancel.load(Ordering::Relaxed),
         }
     }
 }
@@ -1527,15 +1569,263 @@ pub fn query_recycle_bin() -> (u64, u64) {
     query_recycle_bin_for_root(None)
 }
 
-/// Mengosongkan Recycle Bin Windows (`SHEmptyRecycleBinW`) dengan pemantauan progres real-time
-/// per drive serta polling `SHQueryRecycleBinW` di latar belakang.
+/// Mengambil SID pengguna Windows saat ini (mis. `"S-1-5-21-..."`) agar pengosongan paralel
+/// hanya menyentuh `X:\$Recycle.Bin\<SID-pengguna>\` milik pengguna aktif.
+#[cfg(windows)]
+fn current_user_sid_string() -> Option<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
+            return None;
+        }
+
+        let mut len = 0usize;
+        while *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(wide_ptr, len);
+        let sid_str = String::from_utf16_lossy(slice);
+        LocalFree(wide_ptr.cast::<c_void>());
+        if sid_str.starts_with("S-1-") {
+            Some(sid_str)
+        } else {
+            None
+        }
+    }
+}
+
+/// Menghapus file dengan melepas atribut `READONLY` secara otomatis bila gagal pertama kali.
+fn remove_file_clearing_readonly(path: &Path) -> bool {
+    if fs::remove_file(path).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+    }
+    fs::remove_file(path).is_ok()
+}
+
+/// Menghapus folder kosong (atau junction tanpa menelusuri isinya) dengan melepas atribut `READONLY`.
+fn remove_dir_clearing_readonly(path: &Path) -> bool {
+    if fs::remove_dir(path).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+    }
+    fs::remove_dir(path).is_ok()
+}
+
+/// Menghapus seluruh isi folder Recycle Bin pengguna (`$Recycle.Bin\<SID>`) secara paralel
+/// multi-thread (hingga 8 core), menjaga `desktop.ini`, tidak pernah mengikuti junction/symlink,
+/// dan melaporkan progres per-file serta mendukung pembatalan aman.
+fn empty_recycle_bin_dir_parallel(
+    user_bin_dir: &Path,
+    rb_progress: Option<&RecycleBinProgress>,
+    cleaner_progress: Option<&CleanerProgress>,
+) -> (u64, u64, bool) {
+    let is_cancelled = || {
+        rb_progress.map(|p| p.is_cancelled()).unwrap_or(false)
+            || cleaner_progress.map(|p| p.is_cancelled()).unwrap_or(false)
+    };
+
+    if !user_bin_dir.is_dir() || is_reparse_point(user_bin_dir) {
+        return (0, 0, false);
+    }
+
+    let Ok(top_entries) = fs::read_dir(user_bin_dir) else {
+        return (0, 0, false);
+    };
+
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    for entry in top_entries.flatten() {
+        let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name_lower == "desktop.ini" {
+            continue;
+        }
+        stack.push(entry.path());
+    }
+
+    let mut steps: u32 = 0;
+    while let Some(cur) = stack.pop() {
+        steps = steps.wrapping_add(1);
+        if steps & 63 == 0 && is_cancelled() {
+            return (0, 0, true);
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        // Jangan pernah mengikuti junction/symlink; hapus hanya pointer-nya sendiri
+        if is_reparse_point(&cur) || meta.file_type().is_symlink() {
+            if meta.is_dir() {
+                dirs_to_remove.push(cur);
+            } else {
+                files.push((cur, 0));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            dirs_to_remove.push(cur.clone());
+            if let Ok(subs) = fs::read_dir(&cur) {
+                for sub in subs.flatten() {
+                    stack.push(sub.path());
+                }
+            }
+        } else {
+            files.push((cur, meta.len()));
+        }
+    }
+
+    let total_files_found = files.len() as u64;
+    let total_bytes_found: u64 = files.iter().map(|(_, s)| *s).sum();
+    if let Some(p) = rb_progress {
+        p.ensure_totals_at_least(total_files_found, total_bytes_found);
+    }
+    if let Some(cp) = cleaner_progress {
+        cp.ensure_files_total_at_least(total_files_found);
+        cp.ensure_bytes_total_at_least(total_bytes_found);
+    }
+
+    let deleted_files = AtomicU64::new(0);
+    let deleted_bytes = AtomicU64::new(0);
+    let was_cancelled = AtomicBool::new(false);
+
+    if !files.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(files.len());
+        let cursor = AtomicUsize::new(0);
+        let chunk_sz = 16usize;
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if is_cancelled() {
+                        was_cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let start = cursor.fetch_add(chunk_sz, Ordering::Relaxed);
+                    if start >= files.len() {
+                        break;
+                    }
+                    let end = (start + chunk_sz).min(files.len());
+                    let mut local_f = 0u64;
+                    let mut local_b = 0u64;
+                    for (path, sz) in &files[start..end] {
+                        if remove_file_clearing_readonly(path) {
+                            local_f += 1;
+                            local_b = local_b.saturating_add(*sz);
+                        }
+                    }
+                    if local_f > 0 {
+                        deleted_files.fetch_add(local_f, Ordering::Relaxed);
+                        deleted_bytes.fetch_add(local_b, Ordering::Relaxed);
+                        if let Some(p) = rb_progress {
+                            p.add_cleared(local_f, local_b);
+                        }
+                        if let Some(cp) = cleaner_progress {
+                            cp.add_processed(local_f, local_b);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let cancelled_now = was_cancelled.load(Ordering::Relaxed) || is_cancelled();
+    if !cancelled_now && !dirs_to_remove.is_empty() {
+        dirs_to_remove.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        for dir in &dirs_to_remove {
+            if is_cancelled() {
+                return (
+                    deleted_files.load(Ordering::Relaxed),
+                    deleted_bytes.load(Ordering::Relaxed),
+                    true,
+                );
+            }
+            let _ = remove_dir_clearing_readonly(dir);
+        }
+    }
+
+    (
+        deleted_files.load(Ordering::Relaxed),
+        deleted_bytes.load(Ordering::Relaxed),
+        cancelled_now,
+    )
+}
+
+/// Mengosongkan Recycle Bin Windows secara ultra-cepat (penghapusan paralel multi-thread langsung
+/// pada `X:\$Recycle.Bin\<SID>\` per drive, diakhiri sinkronisasi ikon Shell `SHEmptyRecycleBinW`).
+/// Mengembalikan `Ok(cancelled)` atau `Err(pesan)`.
 #[cfg(windows)]
 pub fn empty_recycle_bin_with_progress(
     rb_progress: Option<&RecycleBinProgress>,
     cleaner_progress: Option<&CleanerProgress>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use crate::core::drives::list_drives;
-    use std::time::Duration;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
     };
@@ -1543,11 +1833,16 @@ pub fn empty_recycle_bin_with_progress(
         SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     };
 
+    let is_cancelled = || {
+        rb_progress.map(|p| p.is_cancelled()).unwrap_or(false)
+            || cleaner_progress.map(|p| p.is_cancelled()).unwrap_or(false)
+    };
+
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
     let (start_size, start_items) = query_recycle_bin();
 
-    // Kumpulkan drive yang benar-benar memiliki isi Recycle Bin
     let drives = list_drives();
+    let user_sid = current_user_sid_string();
     let mut non_empty_drives: Vec<(String, PathBuf)> = Vec::new();
     for drv in &drives {
         let (sz, cnt) = query_recycle_bin_for_root(Some(&drv.root_path));
@@ -1561,67 +1856,76 @@ pub fn empty_recycle_bin_with_progress(
         p.update_remaining(start_size, start_items);
     }
 
-    // Thread polling ringan (tiap 150 ms) agar progress bar bergerak halus selama SHEmptyRecycleBinW berjalan
-    let stop_poller = Arc::new(AtomicBool::new(false));
-    let poller_handle = if rb_progress.is_some() || cleaner_progress.is_some() {
-        let stop_flag = stop_poller.clone();
-        let rb_prog = rb_progress.cloned();
-        let cl_prog = cleaner_progress.cloned();
-        let prev_items = Arc::new(AtomicU64::new(start_items));
-        let prev_bytes = Arc::new(AtomicU64::new(start_size));
-        Some(std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(150));
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (cur_sz, cur_cnt) = query_recycle_bin();
-                if let Some(ref p) = rb_prog {
-                    p.update_remaining(cur_sz, cur_cnt);
-                }
-                if let Some(ref cp) = cl_prog {
-                    let last_i = prev_items.swap(cur_cnt, Ordering::Relaxed);
-                    let last_b = prev_bytes.swap(cur_sz, Ordering::Relaxed);
-                    let di = last_i.saturating_sub(cur_cnt);
-                    let db = last_b.saturating_sub(cur_sz);
-                    cp.add_processed(di, db);
+    let mut cancelled = false;
+
+    // Fase 1: Penghapusan paralel super cepat pada X:\$Recycle.Bin\<SID-pengguna>\ untuk tiap drive berisi
+    if let Some(ref sid) = user_sid {
+        let targets: Vec<(String, PathBuf)> = if non_empty_drives.is_empty() {
+            drives
+                .iter()
+                .map(|d| (d.letter.clone(), d.root_path.clone()))
+                .collect()
+        } else {
+            non_empty_drives.clone()
+        };
+
+        for (letter, root_path) in &targets {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let user_bin = root_path.join("$Recycle.Bin").join(sid);
+            if !user_bin.is_dir() {
+                continue;
+            }
+            if let Some(p) = rb_progress {
+                p.set_active_drive(format!("Drive {letter}"));
+            }
+            if let Some(cp) = cleaner_progress {
+                cp.set_current_target(format!("Recycle Bin ({letter})"));
+            }
+
+            let (_df, _db, did_cancel) =
+                empty_recycle_bin_dir_parallel(&user_bin, rb_progress, cleaner_progress);
+            let (cur_sz, cur_cnt) = query_recycle_bin();
+            if let Some(p) = rb_progress {
+                p.update_remaining(cur_sz, cur_cnt);
+                if !did_cancel {
+                    p.inc_drives_done();
                 }
             }
-        }))
-    } else {
-        None
-    };
+            if did_cancel {
+                cancelled = true;
+                break;
+            }
+        }
+    }
 
-    let mut last_hr: i32 = 0;
+    if cancelled {
+        let (final_size, final_count) = query_recycle_bin();
+        if let Some(p) = rb_progress {
+            p.update_remaining(final_size, final_count);
+        }
+        return Ok(true);
+    }
 
+    // Fase 2: Sinkronisasi akhir via SHEmptyRecycleBinW (sangat cepat karena isi sudah terhapus paralel,
+    // sekaligus menyapu sisa izin/drive khusus & menyegarkan ikon Recycle Bin di Desktop/Explorer).
+    let mut last_hr: i32;
     unsafe {
         let co_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let should_uninit = co_hr >= 0;
 
-        if non_empty_drives.is_empty() {
-            if let Some(p) = rb_progress {
-                p.set_active_drive("Recycle Bin");
-            }
-            if let Some(cp) = cleaner_progress {
-                cp.set_current_target("Recycle Bin");
-            }
-            last_hr = SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags);
-            if let Some(p) = rb_progress {
-                p.inc_drives_done();
-            }
-        } else {
+        last_hr = SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags);
+        let (rem_sz, rem_cnt) = query_recycle_bin();
+        if rem_sz > 0 || rem_cnt > 0 {
             for (letter, root_path) in &non_empty_drives {
-                if cleaner_progress
-                    .map(|cp| cp.is_cancelled())
-                    .unwrap_or(false)
-                {
+                if is_cancelled() {
+                    cancelled = true;
                     break;
                 }
                 if let Some(p) = rb_progress {
-                    p.set_active_drive(format!("Drive {letter}"));
-                }
-                if let Some(cp) = cleaner_progress {
-                    cp.set_current_target(format!("Recycle Bin ({letter})"));
+                    p.set_active_drive(format!("Sinkronisasi {letter}"));
                 }
                 let root_wide: Vec<u16> = root_path
                     .to_string_lossy()
@@ -1629,25 +1933,7 @@ pub fn empty_recycle_bin_with_progress(
                     .chain(std::iter::once(0))
                     .collect();
                 let hr_drv = SHEmptyRecycleBinW(std::ptr::null_mut(), root_wide.as_ptr(), flags);
-                if hr_drv != 0 && last_hr == 0 {
-                    last_hr = hr_drv;
-                }
-                let (cur_sz, cur_cnt) = query_recycle_bin();
-                if let Some(p) = rb_progress {
-                    p.update_remaining(cur_sz, cur_cnt);
-                    p.inc_drives_done();
-                }
-            }
-
-            // Fallback sapuan global apabila masih ada sisa
-            let (rem_sz, rem_cnt) = query_recycle_bin();
-            if (rem_sz > 0 || rem_cnt > 0)
-                && !cleaner_progress
-                    .map(|cp| cp.is_cancelled())
-                    .unwrap_or(false)
-            {
-                let hr_all = SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags);
-                if hr_all == 0 {
+                if hr_drv == 0 {
                     last_hr = 0;
                 }
             }
@@ -1658,18 +1944,15 @@ pub fn empty_recycle_bin_with_progress(
         }
     }
 
-    stop_poller.store(true, Ordering::Relaxed);
-    if let Some(h) = poller_handle {
-        let _ = h.join();
-    }
-
     let (final_size, final_count) = query_recycle_bin();
     if let Some(p) = rb_progress {
         p.update_remaining(final_size, final_count);
     }
 
-    if final_size == 0 && final_count == 0 {
-        Ok(())
+    if cancelled {
+        Ok(true)
+    } else if final_size == 0 && final_count == 0 {
+        Ok(false)
     } else if last_hr == 0 {
         Err(format!(
             "Masih tersisa {final_count} item di Recycle Bin (mungkin butuh Mode Admin atau sedang digunakan)."
@@ -1686,7 +1969,7 @@ pub fn empty_recycle_bin_with_progress(
 pub fn empty_recycle_bin_with_progress(
     _rb_progress: Option<&RecycleBinProgress>,
     _cleaner_progress: Option<&CleanerProgress>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     Err("Kosongkan Recycle Bin hanya didukung pada Windows.".to_owned())
 }
 
@@ -1900,6 +2183,267 @@ pub fn execute_clean(
     execute_clean_with_progress(targets, mode, whitelist, is_admin, None)
 }
 
+/// Unit pemindahan ke Recycle Bin: bisa berupa 1 subfolder utuh (O(1) NTFS rename)
+/// atau 1 berkas individual.
+#[derive(Debug, Clone)]
+struct RecycleUnit {
+    path: PathBuf,
+    file_count: u64,
+    total_bytes: u64,
+    is_dir: bool,
+}
+
+/// Merencanakan daftar `RecycleUnit` yang optimal untuk satu folder `root` target:
+/// - Subfolder tingkat atas yang 100% bersih (bebas whitelist/proteksi/reparse/file terkunci/path panjang)
+///   digabung menjadi 1 unit folder utuh agar `SHFileOperationW` cukup melakukan 1 rename NTFS (~5 ms).
+/// - Subfolder yang berisi item terkunci atau dilindungi otomatis dipecah ke level berkas individual.
+fn plan_recycle_units_for_root(
+    root: &Path,
+    allowed_exts: Option<&[&str]>,
+    whitelist: &[PathBuf],
+    progress: Option<&CleanerProgress>,
+    report: &mut CleanReport,
+    discovered_files: &mut u64,
+    discovered_bytes: &mut u64,
+) -> (Vec<RecycleUnit>, Vec<PathBuf>, bool) {
+    let mut units: Vec<RecycleUnit> = Vec::new();
+    let mut dirs_to_prune: Vec<PathBuf> = Vec::new();
+
+    let Ok(top_entries) = fs::read_dir(root) else {
+        return (units, dirs_to_prune, false);
+    };
+
+    for entry in top_entries.flatten() {
+        if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
+            return (units, dirs_to_prune, true);
+        }
+        let top_path = entry.path();
+        match check_delete_safety(&top_path, whitelist) {
+            SafetyDecision::Allowed => {}
+            SafetyDecision::SkippedReparsePoint => {
+                report.skipped_reparse += 1;
+                continue;
+            }
+            SafetyDecision::DeniedProtected(_) | SafetyDecision::DeniedWhitelist(_) => {
+                report.skipped_protected += 1;
+                continue;
+            }
+        }
+        if is_reparse_point(&top_path) {
+            report.skipped_reparse += 1;
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&top_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            report.skipped_reparse += 1;
+            continue;
+        }
+
+        if meta.is_file() {
+            if !matches_allowed_extension(&top_path, allowed_exts) {
+                continue;
+            }
+            let sz = file_size_on_disk(&top_path, meta.len());
+            *discovered_files = discovered_files.saturating_add(1);
+            *discovered_bytes = discovered_bytes.saturating_add(sz);
+            if is_file_locked(&top_path) {
+                report.record_locked(&top_path);
+                if let Some(p) = progress {
+                    p.add_skipped_locked(1);
+                }
+            } else {
+                units.push(RecycleUnit {
+                    path: top_path,
+                    file_count: 1,
+                    total_bytes: sz,
+                    is_dir: false,
+                });
+            }
+            continue;
+        }
+
+        if !meta.is_dir() {
+            continue;
+        }
+
+        // Telusuri seluruh sub-pohon dari subfolder tingkat atas ini untuk menilai apakah
+        // aman dipindahkan utuh sebagai 1 folder ke Recycle Bin.
+        let mut can_move_whole_dir =
+            allowed_exts.is_none() && top_path.as_os_str().len() < 245;
+        let mut sub_unlocked_files: Vec<(PathBuf, u64)> = Vec::new();
+        let mut sub_dirs: Vec<PathBuf> = vec![top_path.clone()];
+        let mut walk_stack: Vec<PathBuf> = Vec::new();
+
+        if let Ok(subs) = fs::read_dir(&top_path) {
+            for sub in subs.flatten() {
+                walk_stack.push(sub.path());
+            }
+        }
+
+        let mut walk_steps: u32 = 0;
+        while let Some(cur) = walk_stack.pop() {
+            walk_steps = walk_steps.wrapping_add(1);
+            if walk_steps & 63 == 0 && progress.map(|p| p.is_cancelled()).unwrap_or(false) {
+                return (units, dirs_to_prune, true);
+            }
+            match check_delete_safety(&cur, whitelist) {
+                SafetyDecision::Allowed => {}
+                SafetyDecision::SkippedReparsePoint => {
+                    report.skipped_reparse += 1;
+                    can_move_whole_dir = false;
+                    continue;
+                }
+                SafetyDecision::DeniedProtected(_) | SafetyDecision::DeniedWhitelist(_) => {
+                    report.skipped_protected += 1;
+                    can_move_whole_dir = false;
+                    continue;
+                }
+            }
+            if is_reparse_point(&cur) {
+                report.skipped_reparse += 1;
+                can_move_whole_dir = false;
+                continue;
+            }
+            let Ok(cmeta) = fs::symlink_metadata(&cur) else {
+                can_move_whole_dir = false;
+                continue;
+            };
+            if cmeta.file_type().is_symlink() {
+                report.skipped_reparse += 1;
+                can_move_whole_dir = false;
+                continue;
+            }
+            if cur.as_os_str().len() >= 245 {
+                can_move_whole_dir = false;
+            }
+
+            if cmeta.is_dir() {
+                sub_dirs.push(cur.clone());
+                if let Ok(children) = fs::read_dir(&cur) {
+                    for ch in children.flatten() {
+                        walk_stack.push(ch.path());
+                    }
+                }
+            } else if cmeta.is_file() {
+                if !matches_allowed_extension(&cur, allowed_exts) {
+                    can_move_whole_dir = false;
+                    continue;
+                }
+                let sz = file_size_on_disk(&cur, cmeta.len());
+                *discovered_files = discovered_files.saturating_add(1);
+                *discovered_bytes = discovered_bytes.saturating_add(sz);
+                if is_file_locked(&cur) {
+                    report.record_locked(&cur);
+                    if let Some(p) = progress {
+                        p.add_skipped_locked(1);
+                    }
+                    can_move_whole_dir = false;
+                } else {
+                    sub_unlocked_files.push((cur, sz));
+                }
+            }
+        }
+
+        if can_move_whole_dir && sub_unlocked_files.len() >= 2 {
+            let total_b: u64 = sub_unlocked_files.iter().map(|(_, s)| *s).sum();
+            units.push(RecycleUnit {
+                path: top_path,
+                file_count: sub_unlocked_files.len() as u64,
+                total_bytes: total_b,
+                is_dir: true,
+            });
+        } else {
+            for (fp, sz) in sub_unlocked_files {
+                units.push(RecycleUnit {
+                    path: fp,
+                    file_count: 1,
+                    total_bytes: sz,
+                    is_dir: false,
+                });
+            }
+            if allowed_exts.is_none() {
+                dirs_to_prune.extend(sub_dirs);
+            }
+        }
+    }
+
+    (units, dirs_to_prune, false)
+}
+
+/// Mengirim batch `RecycleUnit` ke Recycle Bin Windows dengan *binary-split fallback*
+/// agar 1 file terkunci tidak memaksa panggilan Shell 1-per-1 untuk seluruh batch.
+fn send_recycle_slice_binary_split(
+    slice: &[RecycleUnit],
+    whitelist: &[PathBuf],
+    progress: Option<&CleanerProgress>,
+    report: &mut CleanReport,
+) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
+        return true;
+    }
+
+    let paths: Vec<&Path> = slice.iter().map(|u| u.path.as_path()).collect();
+    if send_paths_to_recycle_bin(&paths).is_ok() {
+        let total_f: u64 = slice.iter().map(|u| u.file_count).sum();
+        let total_b: u64 = slice.iter().map(|u| u.total_bytes).sum();
+        report.files_processed = report.files_processed.saturating_add(total_f);
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(total_b);
+        if let Some(p) = progress {
+            p.add_processed(total_f, total_b);
+        }
+        return false;
+    }
+
+    if slice.len() == 1 {
+        let unit = &slice[0];
+        if unit.is_dir {
+            // Jika subfolder utuh mendadak gagal (mis. ada file baru terkunci), pecah & pindahkan file yang bebas
+            let mut dummy_f = 0u64;
+            let mut dummy_b = 0u64;
+            let (fallback_units, fallback_dirs, cancelled) = plan_recycle_units_for_root(
+                &unit.path,
+                None,
+                whitelist,
+                progress,
+                report,
+                &mut dummy_f,
+                &mut dummy_b,
+            );
+            if cancelled {
+                return true;
+            }
+            for chunk in fallback_units.chunks(128) {
+                if send_recycle_slice_binary_split(chunk, whitelist, progress, report) {
+                    return true;
+                }
+            }
+            let mut dirs = fallback_dirs;
+            dirs.push(unit.path.clone());
+            dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+            for d in dirs {
+                let _ = fs::remove_dir(&d);
+            }
+        } else {
+            report.record_locked(&unit.path);
+            if let Some(p) = progress {
+                p.add_skipped_locked(1);
+            }
+        }
+        return false;
+    }
+
+    let mid = slice.len() / 2;
+    if send_recycle_slice_binary_split(&slice[..mid], whitelist, progress, report) {
+        return true;
+    }
+    send_recycle_slice_binary_split(&slice[mid..], whitelist, progress, report)
+}
+
 /// Versi berprogres dari `execute_clean` dengan pelaporan live & dukungan pembatalan aman (*graceful cancel*).
 pub fn execute_clean_with_progress(
     targets: &[CleanTarget],
@@ -1972,6 +2516,43 @@ pub fn execute_clean_with_progress(
             }
             if is_reparse_point(root) {
                 report.skipped_reparse += 1;
+                continue;
+            }
+
+            if mode == CleanMode::RecycleBin {
+                let (units, mut dirs_to_prune, cancelled) = plan_recycle_units_for_root(
+                    root,
+                    allowed_exts,
+                    whitelist,
+                    progress,
+                    &mut report,
+                    &mut discovered_files_so_far,
+                    &mut discovered_bytes_so_far,
+                );
+                if let Some(p) = progress {
+                    p.ensure_files_total_at_least(discovered_files_so_far);
+                    p.ensure_bytes_total_at_least(discovered_bytes_so_far);
+                }
+                if cancelled {
+                    report.cancelled = true;
+                    break 'outer_targets;
+                }
+
+                // Batch adaptif 128 unit (subfolder utuh + file lepas) + binary-split fallback
+                for chunk in units.chunks(128) {
+                    if send_recycle_slice_binary_split(chunk, whitelist, progress, &mut report) {
+                        report.cancelled = true;
+                        break 'outer_targets;
+                    }
+                }
+
+                if allowed_exts.is_none() {
+                    dirs_to_prune
+                        .sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+                    for dir in dirs_to_prune {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                }
                 continue;
             }
 
@@ -2062,69 +2643,7 @@ pub fn execute_clean_with_progress(
                     }
                 }
                 CleanMode::RecycleBin => {
-                    let mut unlocked_batch: Vec<(PathBuf, u64)> = Vec::new();
-                    for (file_path, size) in files_to_clean {
-                        if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
-                            report.cancelled = true;
-                            break 'outer_targets;
-                        }
-                        if is_file_locked(&file_path) {
-                            report.record_locked(&file_path);
-                            if let Some(p) = progress {
-                                p.add_skipped_locked(1);
-                            }
-                        } else {
-                            unlocked_batch.push((file_path, size));
-                        }
-                    }
-
-                    // Batch kecil (16 file) agar progress bar & tombol Batal responsif secara live
-                    for chunk in unlocked_batch.chunks(16) {
-                        if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
-                            report.cancelled = true;
-                            break 'outer_targets;
-                        }
-                        let paths: Vec<&Path> = chunk.iter().map(|(p, _)| p.as_path()).collect();
-                        if send_paths_to_recycle_bin(&paths).is_ok() {
-                            let chunk_bytes: u64 = chunk.iter().map(|(_, s)| *s).sum();
-                            let chunk_cnt = chunk.len() as u64;
-                            report.files_processed += chunk_cnt;
-                            report.reclaimed_bytes =
-                                report.reclaimed_bytes.saturating_add(chunk_bytes);
-                            if let Some(p) = progress {
-                                p.add_processed(chunk_cnt, chunk_bytes);
-                            }
-                        } else {
-                            for (p_path, size) in chunk {
-                                if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
-                                    report.cancelled = true;
-                                    break 'outer_targets;
-                                }
-                                if send_paths_to_recycle_bin(&[p_path.as_path()]).is_ok() {
-                                    report.files_processed += 1;
-                                    report.reclaimed_bytes =
-                                        report.reclaimed_bytes.saturating_add(*size);
-                                    if let Some(p) = progress {
-                                        p.add_processed(1, *size);
-                                    }
-                                } else {
-                                    report.record_locked(p_path);
-                                    if let Some(p) = progress {
-                                        p.add_skipped_locked(1);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Jika target berfilter ekstensi (mis. Panther), jangan hapus subfolder sistem
-                    if allowed_exts.is_none() {
-                        dirs_to_prune
-                            .sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-                        for dir in dirs_to_prune {
-                            let _ = fs::remove_dir(&dir);
-                        }
-                    }
+                    // Sudah ditangani oleh jalur teroptimasi `plan_recycle_units_for_root` di atas.
                 }
                 CleanMode::Permanent => {
                     for (file_path, size) in files_to_clean {
@@ -2202,11 +2721,17 @@ pub fn execute_clean_with_progress(
                         let freed_items = rb_items.saturating_sub(after_items);
                         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(freed_bytes);
                         report.files_processed = report.files_processed.saturating_add(freed_items);
-                        if let Err(err) = res {
-                            report.skipped_locked =
-                                report.skipped_locked.saturating_add(after_items.max(1));
-                            if report.locked_samples.len() < 20 {
-                                report.locked_samples.push(format!("Recycle Bin: {err}"));
+                        match res {
+                            Ok(true) => {
+                                report.cancelled = true;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                report.skipped_locked =
+                                    report.skipped_locked.saturating_add(after_items.max(1));
+                                if report.locked_samples.len() < 20 {
+                                    report.locked_samples.push(format!("Recycle Bin: {err}"));
+                                }
                             }
                         }
                     }
@@ -2586,5 +3111,83 @@ mod tests {
         assert_eq!(snap.cleared_bytes(), 6_000);
         assert_eq!(snap.percent(), 60);
         assert_eq!(snap.active_drive, "Drive C:");
+    }
+
+    #[test]
+    fn test_parallel_recycle_bin_dir_empty_preserves_desktop_ini_and_clears_readonly() {
+        let bin_dir = make_temp_test_dir("sim_rb_bin");
+        let desktop_ini = bin_dir.join("desktop.ini");
+        fs::write(&desktop_ini, b"[.ShellClassInfo]\r\n").unwrap();
+
+        let sub_dir = bin_dir.join("$R12345");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let ro_file = sub_dir.join("readonly.tmp");
+        fs::write(&ro_file, vec![7u8; 4096]).unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        for i in 0..24 {
+            fs::write(bin_dir.join(format!("$I{i}.tmp")), vec![3u8; 512]).unwrap();
+        }
+
+        let prog = RecycleBinProgress::new(0, 0);
+        let (deleted_f, deleted_b, cancelled) =
+            empty_recycle_bin_dir_parallel(&bin_dir, Some(&prog), None);
+
+        assert!(!cancelled);
+        assert_eq!(deleted_f, 25);
+        assert!(deleted_b >= 4096 + 24 * 512);
+        assert!(desktop_ini.exists(), "desktop.ini wajib dipertahankan");
+        assert!(!ro_file.exists(), "file read-only harus terhapus");
+        assert!(!sub_dir.exists(), "subfolder kosong harus ikut terhapus");
+        assert_eq!(prog.snapshot().percent(), 100);
+
+        let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn test_plan_recycle_units_groups_clean_subfolder_and_splits_whitelisted() {
+        let root = make_temp_test_dir("plan_units");
+        let clean_dir = root.join("clean_cache");
+        let mixed_dir = root.join("mixed_cache");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::create_dir_all(&mixed_dir).unwrap();
+
+        fs::write(clean_dir.join("a.tmp"), vec![1u8; 1024]).unwrap();
+        fs::write(clean_dir.join("b.tmp"), vec![2u8; 2048]).unwrap();
+        fs::write(clean_dir.join("c.tmp"), vec![3u8; 1024]).unwrap();
+
+        let keep_file = mixed_dir.join("keep.tmp");
+        let drop_file = mixed_dir.join("drop.tmp");
+        fs::write(&keep_file, vec![4u8; 1024]).unwrap();
+        fs::write(&drop_file, vec![5u8; 1024]).unwrap();
+
+        let whitelist = vec![keep_file.clone()];
+        let mut report = CleanReport::new(CleanMode::RecycleBin, 1);
+        let mut disc_f = 0u64;
+        let mut disc_b = 0u64;
+
+        let (units, _dirs, cancelled) = plan_recycle_units_for_root(
+            &root,
+            None,
+            &whitelist,
+            None,
+            &mut report,
+            &mut disc_f,
+            &mut disc_b,
+        );
+
+        assert!(!cancelled);
+        assert_eq!(report.skipped_protected, 1);
+        // clean_cache harus digabung jadi 1 unit folder utuh (3 file)
+        let dir_unit = units.iter().find(|u| u.is_dir && u.path == clean_dir);
+        assert!(dir_unit.is_some(), "clean_cache harus jadi 1 unit folder O(1)");
+        assert_eq!(dir_unit.unwrap().file_count, 3);
+        // mixed_cache harus dipecah: drop.tmp ada, keep.tmp tidak boleh masuk
+        assert!(units.iter().any(|u| !u.is_dir && u.path == drop_file));
+        assert!(!units.iter().any(|u| u.path == keep_file || u.path == mixed_dir));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

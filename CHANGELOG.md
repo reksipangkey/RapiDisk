@@ -10,6 +10,15 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 
 ---
 
+## [1.8.1] - 2027-01-02
+
+### Diubah
+- **Optimasi Kecepatan Pengosongan & Pembersihan Mode Recycle Bin (10×–50× Lebih Cepat):**
+  - **Pengosongan Recycle Bin Paralel Multi-Thread:** Menghapus isi `X:\$Recycle.Bin\<SID-pengguna>\` secara paralel hingga 8 core CPU (aman hanya menyentuh Recycle Bin pengguna aktif, mempertahankan `desktop.ini`, melepas atribut `READONLY`, anti-junction, diakhiri sinkronisasi cepat `SHEmptyRecycleBinW`), lengkap dengan progres real-time per-file dan tombol **Batal** di kartu Recycle Bin Tab Pemeliharaan.
+  - **Pembersihan Mode Recycle Bin per-Subfolder (*O(1) NTFS Rename*) & *Binary-Split Batch*:** Subfolder cache yang bersih dari file terkunci/whitelist/reparse kini dipindahkan utuh sebagai 1 unit folder alih-alih ribuan file individual, dengan ukuran batch adaptif 128 unit dan *binary-split fallback* jika mendadak ada file terkunci.
+
+---
+
 ## [1.8.0] - 2027-01-02
 
 ### Ditambahkan
@@ -156,7 +165,8 @@ Format mengacu pada [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - **Riwayat & Log Aktivitas:** Pencatatan permanen di `%APPDATA%\RapiDisk\history.json` dengan filter jenis aksi dan tombol **Salin Log**.
 - **Distribusi & Otomasi:** Ikon Windows kustom, installer **Inno Setup 6** (`RapiDisk-vX.Y.Z-setup-x64.exe`), binary portabel 1 file `.exe` (< 5 MB), serta workflow **GitHub Actions CI & Release** lengkap dengan `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/reksipangkey/RapiDisk/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/reksipangkey/RapiDisk/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/reksipangkey/RapiDisk/compare/v1.5.0...v1.6.0

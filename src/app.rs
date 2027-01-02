@@ -179,7 +179,7 @@ enum BgEvent {
         initial_items: u64,
         remaining_bytes: u64,
         remaining_items: u64,
-        result: Result<(), String>,
+        result: Result<bool, String>,
     },
     AnalyzerFinished {
         mode: AnalyzerScanMode,
@@ -1239,7 +1239,7 @@ impl RapiDiskApp {
                     let freed_bytes = initial_bytes.saturating_sub(remaining_bytes);
                     let freed_items = initial_items.saturating_sub(remaining_items);
                     match result {
-                        Ok(()) => {
+                        Ok(false) => {
                             self.record_history(
                                 HistoryKind::Maintenance,
                                 "Kosongkan Recycle Bin".to_owned(),
@@ -1257,6 +1257,31 @@ impl RapiDiskApp {
                                 Some(format!(
                                     "{} dibebaskan.",
                                     format_bytes(freed_bytes.max(initial_bytes))
+                                )),
+                            );
+                        }
+                        Ok(true) => {
+                            if freed_items > 0 || freed_bytes > 0 {
+                                self.record_history(
+                                    HistoryKind::Maintenance,
+                                    "Kosongkan Recycle Bin • Dibatalkan".to_owned(),
+                                    format!(
+                                        "{} item dikosongkan sebelum dibatalkan • {} tersisa.",
+                                        format_count(freed_items),
+                                        format_count(remaining_items)
+                                    ),
+                                    freed_bytes,
+                                    freed_items,
+                                    0,
+                                    vec![],
+                                );
+                            }
+                            self.toasts.warning(
+                                "Pengosongan Recycle Bin Dibatalkan",
+                                Some(format!(
+                                    "{} sempat dibebaskan • {} item tersisa.",
+                                    format_bytes(freed_bytes),
+                                    format_count(remaining_items)
                                 )),
                             );
                         }
@@ -2462,6 +2487,12 @@ impl RapiDiskApp {
             }
             MaintenanceAction::EmptyRecycleBin => {
                 self.start_empty_recycle_bin(ctx);
+            }
+            MaintenanceAction::CancelEmptyRecycleBin => {
+                if let Some(prog) = &self.maintenance.recycle_bin_progress {
+                    prog.request_cancel();
+                    ctx.request_repaint();
+                }
             }
             MaintenanceAction::OpenRecycleBin => {
                 if let Err(err) = open_recycle_bin() {

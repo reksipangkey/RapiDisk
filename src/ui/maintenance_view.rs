@@ -17,6 +17,7 @@ pub enum MaintenanceAction {
     OpenDiskCleanup,
     OpenStorageSense,
     EmptyRecycleBin,
+    CancelEmptyRecycleBin,
     OpenRecycleBin,
     QueryCompactOs,
     RefreshRelocationOverview,
@@ -164,7 +165,9 @@ pub fn show_maintenance_view(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.spinner();
-                    let status_text = if snap.initial_items > 0 {
+                    let status_text = if snap.cancelled {
+                        "Membatalkan pengosongan Recycle Bin...".to_owned()
+                    } else if snap.initial_items > 0 {
                         format!(
                             "{pct}% • Mengosongkan {} • {}/{} item ({})",
                             snap.active_drive,
@@ -185,8 +188,40 @@ pub fn show_maintenance_view(
                     );
                 });
                 ui.add_space(6.0);
-                let bar_w = ui.available_width().max(120.0);
-                paint_compact_progress_bar(ui, bar_w, 8.0, frac, STATUS_AMBER, pct == 0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let cancel_w = if snap.cancelled { 104.0 } else { 62.0 };
+                    let bar_w = (ui.available_width() - cancel_w - 8.0).max(100.0);
+                    paint_compact_progress_bar(ui, bar_w, 8.0, frac, STATUS_AMBER, pct == 0);
+
+                    let cancel_btn = egui::Button::new(
+                        egui::RichText::new(if snap.cancelled { "Membatalkan..." } else { "Batal" })
+                            .font(bold_font(10.5))
+                            .color(if snap.cancelled { TEXT_MUTED } else { STATUS_ROSE }),
+                    )
+                    .fill(if snap.cancelled {
+                        BG_INSET
+                    } else {
+                        with_alpha(STATUS_ROSE, 20)
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if snap.cancelled {
+                            BORDER_SUBTLE
+                        } else {
+                            with_alpha(STATUS_ROSE, 90)
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(cancel_w, 22.0));
+                    let resp = ui.add_enabled(!snap.cancelled, cancel_btn);
+                    if !snap.cancelled && resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        action = MaintenanceAction::CancelEmptyRecycleBin;
+                    }
+                });
             } else {
                 ui.add_space(26.0);
                 ui.horizontal(|ui| {
